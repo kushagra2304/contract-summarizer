@@ -48,6 +48,6 @@ if uploaded_file:
     st.subheader("💬 Ask Questions about the Contract")
     question = st.text_input("Type your question here...")
     if question:
-        qa_chain = summarize_chain()  # reuse or make a retrievalQA chain
+        qa_chain = summarize_chain()
         response = qa_chain.run(f"Answer this question based on the contract: {question}\n\n{text}")
         st.write(response)

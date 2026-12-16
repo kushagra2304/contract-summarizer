@@ -1,0 +1,30 @@
+# Python backend dependencies, pinned to versions that support Python 3.10
+# (the Python this project's venv uses). Tested: `pytest` passes on 3.10.
+#
+# Python 3.10 reached end-of-life in October 2026, and new releases of FastAPI,
+# PyMuPDF and others now require Python 3.11+. Recreating the venv with
+# Python 3.12 later lets you upgrade these pins. Upgrade deliberately, then
+# re-run `pytest`.
+langchain==0.3.27
+langchain-core==0.3.79
+langchain-huggingface==0.3.1
+langchain-text-splitters==0.3.11
+huggingface_hub==0.35.3
+pydantic==2.12.0
+pydantic-settings==2.11.0
+
+# PDF parsing (Phase 1). AGPL licence: fine for open-source/personal projects.
+pymupdf==1.28.2              # 2.x needs Python 3.11+
+
+# HTTP API
+fastapi==0.162.5             # 0.163+ needs Python 3.11+
+uvicorn==0.54.0
+python-multipart==0.0.32     # FastAPI needs it to receive file uploads
+
+# Development
+pytest==9.2.0
+httpx==0.29.0                # used by FastAPI's TestClient
+
+# Optional, only if you configure a fallback provider:
+# langchain-groq
+# langchain-openai

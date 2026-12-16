@@ -19,10 +19,10 @@ def simplify_chain():
         template=template
     )
     llm = HuggingFaceEndpoint(
-        model="mistralai/Mistral-7B-Instruct-v0.3",  # ✅ positional argument
-        temperature=0.3,                                   # ✅ positional argument
-        max_new_tokens=512,                                # ✅ positional argument
-        huggingfacehub_api_token=hf_token                 # ✅ positional argument
+        model="mistralai/Mistral-7B-Instruct-v0.3",
+        temperature=0.3,                                   
+        max_new_tokens=512,                                
+        huggingfacehub_api_token=hf_token               
     )
     llm = ChatHuggingFace(llm=llm)
     chain=LLMChain(llm=llm,prompt=prompt)

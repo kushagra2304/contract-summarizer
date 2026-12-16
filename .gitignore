@@ -64,3 +64,11 @@ Thumbs.db
 # Other
 *.bak
 *.swp
+
+# Example env files hold no secrets, so they ARE committed.
+# (Without this line, the ".env.*" rule above would ignore .env.example.)
+!.env.example
+
+# Frontend build output and dependencies (also ignored in frontend/.gitignore)
+node_modules/
+.next/
