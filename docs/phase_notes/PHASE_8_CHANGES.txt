@@ -1,0 +1,250 @@
+PHASE 8 - PRODUCTION: STREAMING, RELIABILITY, LIMITS, OBSERVABILITY, DOCKER
+==========================================================================
+
+GOAL
+----
+Make the app behave well when things are slow, failing, abused or deployed
+(Day 35):
+  1. SLOW WORK: uploads are processed in the background; answers stream
+     their progress instead of showing a spinner.
+  2. FAILING PROVIDER: a circuit breaker stops calling a model that keeps
+     failing and sends traffic to the fallback.
+  3. ABUSE / COST: per-user rate limits on everything that costs CPU or
+     model calls.
+  4. OBSERVABILITY: request ids, latency percentiles, LLM calls, tokens and
+     estimated cost, cache hits, breaker states at GET /metrics; readiness
+     check at GET /health/ready.
+  5. DEPLOYMENT: Dockerfiles for both apps and a docker compose file with a
+     real Qdrant server.
+
+
+1. BACKGROUND INGESTION
+-----------------------
+app/ingestion/parser.py
+  - The cheap checks (PDF magic bytes, opens, not encrypted, page limit) moved
+    into _open_checked(); parse_pdf() uses it, and the new check_pdf() runs
+    only these checks and returns the page count (milliseconds).
+  - WHY split: the upload request can still answer 422 at once for a wrong
+    file, before the slow work leaves the request.
+
+app/documents.py
+  - start_ingest(user, bytes, filename) -> (record, needs_processing):
+    same file already ready OR processing -> (existing, False);
+    otherwise check_pdf(), save a record with status "processing" and the
+    page count -> (record, True).
+  - process(user, bytes, filename): runs the existing ingest() and NEVER
+    raises: InvalidDocumentError -> status "failed" with its message; any
+    other exception -> logged, status "failed" with the exception type.
+    WHY never raise: nobody is waiting for a background task; an exception
+    there would just vanish and leave the document "processing" forever.
+  - ingest() itself is unchanged (it saves the "ready" record over the
+    "processing" one).
+
+app/storage/repository.py
+  - fail_interrupted(): at start-up, every document still "processing" is
+    set to "failed" ("interrupted by a server restart, upload again").
+    WHY: background tasks live in the process; a restart kills them. A real
+    job queue (Celery, RQ, arq + Redis) would resume them instead.
+
+app/api/routes.py  POST /documents
+  - New file -> 202 Accepted, body status "processing";
+    BackgroundTasks.add_task(docs.process, ...). A plain (sync) function in
+    BackgroundTasks runs in the thread pool AFTER the response is sent.
+  - Same file again -> 200 with already_uploaded=true.
+  - Bad file -> 422 straight away (check_pdf).
+  - Every analysis endpoint already answered 409 for non-ready documents.
+
+frontend/lib/api.ts  uploadAndWait(file, onProgress)
+  - Uploads, then polls GET /documents/{id} every 1.5 s while "processing"
+    (gives up after 5 minutes), throws the error text on "failed".
+  - Keeps already_uploaded from the upload reply (GET always says true,
+    because GET means "reopening a saved document").
+frontend/components/UploadPanel.tsx: uses it, shows the progress line.
+frontend/components/ContractWorkspace.tsx: opening a "processing" or
+  "failed" document from the saved list shows a message instead.
+
+
+2. STREAMED ANSWERS (Server-Sent Events)
+----------------------------------------
+app/qa.py
+  - run_qa() is now two steps: retrieve_sources() and answer_from_sources().
+    run_qa() still calls both (used by /ask and the eval scripts).
+
+app/api/routes.py
+  - _ask_events(...): the whole /ask pipeline as an ASYNC GENERATOR. It
+    yields ("status", "Searching the contract...") between steps and finally
+    ("result", AskResponse). Guards, rewrite, cache and verification are
+    exactly as before; the rewrite call now also gets a trace config.
+  - POST /ask: consumes the generator and returns the result (unchanged API).
+  - POST /ask/stream (new): StreamingResponse, media type
+    text/event-stream. Each event is "event: <name>\ndata: <json>\n\n".
+    Events: status {"message"}, result (the AskResponse), error
+    {"status","detail"}.
+  - The generator is advanced to its FIRST event before the response
+    starts, so guardrail refusals (400), empty questions (422), 404/409/429
+    are still real HTTP status codes. Errors after the stream started can
+    only be sent as an "error" event (the 200 is already on the wire).
+  - Headers: Cache-Control: no-cache; X-Accel-Buffering: no (stops nginx
+    from buffering the stream).
+  - WHY progress and not answer tokens: the answer is JSON whose quotes are
+    VERIFIED before it is shown (Phase 6). Streaming raw tokens would show
+    text that verification might replace a second later.
+
+frontend/lib/api.ts  askStream(docId, question, history, onStatus)
+  - fetch + ReadableStream + TextDecoderStream; buffers until a blank line,
+    then reads the "event:" and "data:" lines of each block.
+  - WHY not EventSource: it only does GET, with no body and no custom
+    headers, and we need POST + X-User-Id.
+  - Also refactored: send() (fetch + network error) and toApiError() (reads
+    FastAPI's {"detail"}) are shared by request() and askStream().
+frontend/components/AskPanel.tsx: uses askStream; shows the status line
+  ("Reading 5 relevant clauses...") while busy.
+
+
+3. CIRCUIT BREAKER  (NEW app/reliability.py, app/llm.py, app/structured.py)
+--------------------------------------------------------------------------
+CircuitBreaker(name, failure_threshold=5, reset_after_s=30, clock):
+  closed    -> calls go through; consecutive failures are counted.
+  open      -> after `failure_threshold` failures in a row; every call
+               raises CircuitOpenError at once, for reset_after_s seconds.
+  half_open -> after the pause ONE trial call goes through (a second
+               concurrent call is still refused). Success -> closed;
+               failure -> open again.
+  - Thread-safe (a lock), and the clock is injectable so tests move time by
+    hand instead of sleeping.
+app/llm.py
+  - breaker_for(provider, model): one breaker per model, shared by every
+    chain (module dict _BREAKERS, shown in /metrics).
+  - guard(runnable, breaker): a RunnableLambda (sync + async) that calls
+    before_call(), then the model, then record_success / record_failure.
+  - get_llm(): primary = guard(retry(model)), THEN .with_fallbacks([...]).
+    Order matters: one request that fails after all its retries = one
+    failure; an open breaker raises CircuitOpenError, which with_fallbacks
+    catches -> the fallback model answers immediately.
+  - WHY: without it, every request to a dead provider waits timeout x
+    retries before reaching the fallback, and keeps hammering the provider.
+app/structured.py: the native structured-output path is guarded the same way.
+routes._error_message(): CircuitOpenError -> "The AI model is temporarily
+  unavailable. Please try again in a minute." (502).
+
+
+4. RATE LIMITING  (app/reliability.py TokenBucket, app/api/routes.py)
+--------------------------------------------------------------------
+TokenBucket(capacity, refill_per_s): per key (user id) a bucket of tokens;
+  a request takes one; tokens refill continuously. try_acquire() returns 0
+  (allowed) or the seconds to wait.
+  WHY a token bucket: allows short bursts (open a document, click three
+  tabs) but caps sustained use. Every LLM request costs money and quota
+  (OWASP LLM10, unbounded consumption).
+routes.rate_limit dependency: uses app.state.limiter (created in the
+  lifespan from RATE_LIMIT_BURST and RATE_LIMIT_PER_MINUTE); over the limit
+  -> 429 with a Retry-After header. Applied to: upload, simplify, risks,
+  summary, ask, ask/stream. Not to cheap reads (lists, clauses, health).
+LIMITATION: in-memory, one process. Several workers/servers need the bucket
+  in Redis. That is also why the Dockerfile runs ONE uvicorn worker.
+
+
+5. OBSERVABILITY  (NEW app/observability.py, app/api/main.py)
+-------------------------------------------------------------
+RequestContextMiddleware:
+  - X-Request-ID: reuses the caller's header or generates one, stores it in
+    request.state, returns it in the response, logs it.
+  - One log line per request: id, method, ROUTE TEMPLATE
+    (/documents/{doc_id}/ask, not the real URL, so metrics don't explode
+    into one entry per document), status, milliseconds.
+  - For /ask/stream the time measured is until the response STARTS.
+Metrics (in-process, thread-safe): request counts per route+status, last 500
+  latencies per route -> p50/p95, LLM calls/errors/tokens, cache hits per
+  task, rate-limited count. snapshot() adds an estimated cost from
+  COST_PER_1K_INPUT/OUTPUT_TOKENS_USD (0 by default: set your provider's
+  current price).
+TokenUsageCallback: a LangChain callback handler. on_llm_end reads
+  usage_metadata (the standard) or llm_output["token_usage"]; on_llm_error
+  counts errors. Attached to every chain call through _trace_config()
+  ("callbacks": [TOKEN_CALLBACK]). Free Hugging Face endpoints often report
+  no tokens: then only the call count is reliable.
+Cache hits are counted in simplify, risks, summary and ask.
+main.py:
+  - GET /health stays a liveness check (process is up).
+  - GET /health/ready: checks SQLite and Qdrant; 503 if either fails.
+    WHY both: "up" and "able to serve" differ; a load balancer should stop
+    sending traffic to a process that can't reach its database, not kill it.
+  - GET /metrics: the snapshot + circuit breaker states. Unauthenticated
+    here: in production put it behind auth or an internal port.
+  - CORS: X-Request-ID allowed as a request header; X-Request-ID and
+    Retry-After exposed to browser JavaScript.
+  - Version 0.8.0.
+WHY JSON metrics and not Prometheus yet: you can see what to measure with
+  nothing to install; each counter maps directly onto a prometheus_client
+  Counter/Histogram later.
+
+
+6. DOCKER
+---------
+Dockerfile (backend, project root)
+  - python:3.10-slim (same Python as development, same pinned wheels).
+  - requirements first, code later: Docker layer caching skips pip install
+    when only code changes.
+  - Downloads the three fastembed models AT BUILD TIME into /models
+    (FASTEMBED_CACHE_PATH): containers start fast and work offline.
+  - Non-root user; HEALTHCHECK on /health; one uvicorn worker (see 4).
+.dockerignore: .env, data/, frontend/, tests, eval, docs, venvs stay out of
+  the image. Secrets are passed at run time (env_file), never baked in.
+frontend/next.config.ts: output "standalone" (a minimal server.js with only
+  the node_modules it needs).
+frontend/Dockerfile: two stages (build with npm ci + next build; run with
+  only .next/standalone, static files and public/), user "node".
+  NEXT_PUBLIC_API_URL is a BUILD ARGUMENT: Next.js inlines it into the
+  browser bundle, and it must be the address the user's BROWSER uses
+  (http://localhost:8000), not the Docker-internal http://api:8000.
+frontend/.dockerignore: node_modules, .next, local env files.
+docker-compose.yml:
+  - qdrant: qdrant/qdrant:v1.20.3 (same minor version as qdrant-client
+    1.20), a named volume, no published port (only the api talks to it).
+  - api: built from the root, env_file .env, QDRANT_URL=http://qdrant:6333
+    (service name = hostname), SQLite on a named volume, port 8000.
+  - frontend: built with the API URL argument, port 3000.
+  - restart: unless-stopped.
+
+
+SETTINGS (app/config.py, .env.example)
+--------------------------------------
+CIRCUIT_FAILURE_THRESHOLD=5, CIRCUIT_RESET_S=30, RATE_LIMIT_PER_MINUTE=30,
+RATE_LIMIT_BURST=10, COST_PER_1K_INPUT_TOKENS_USD=0,
+COST_PER_1K_OUTPUT_TOKENS_USD=0.
+
+
+TESTS (suite: 91 passed on Python 3.10)
+---------------------------------------
+NEW tests/test_reliability.py (5): breaker opens / half-opens / allows one
+  trial / re-opens / resets on success (fake clock); a guarded model that
+  keeps failing is called only `threshold` times, then the fallback answers
+  directly; token bucket burst, wait time, refill, separate users.
+tests/test_api.py:
+  - upload fixture: 202 + "processing", then GET shows "ready" (TestClient
+    runs background tasks before returning); re-upload -> 200.
+  - NEW: failed processing -> status "failed" with the error, analyses 409;
+    rate limit -> 429 + Retry-After; /ask/stream sends status events then a
+    result; a guardrail refusal on /ask/stream is a real 400; X-Request-ID
+    echoed, /health/ready, /metrics counts.
+tests/conftest.py: RATE_LIMIT_BURST=1000 so tests are not rate limited.
+
+Browser check (Playwright, real API with fake models + production frontend
+build): upload -> processing -> ready, red flags, a streamed question showed
+"Reading 5 relevant clauses..." and then the cited answer; no console errors.
+
+
+WHAT WAS NOT DONE, AND WHY
+--------------------------
+- Redis cache / shared rate limits / shared locks: only needed with more
+  than one API process. The SQLite result cache already persists across
+  restarts. The places to change are marked in the code (TokenBucket,
+  DocumentService.lock, background tasks).
+- Token streaming of answer text: deliberately not done (see 2).
+
+NOT TESTED HERE
+---------------
+- docker build / docker compose up: Docker is not available in this
+  sandbox. The frontend "standalone" build itself was run and works.
+- Real model downloads and real LLM calls (no access to Hugging Face from
+  the sandbox): all model use was faked.

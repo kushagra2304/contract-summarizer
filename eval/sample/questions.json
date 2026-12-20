@@ -1,0 +1,15 @@
+[
+  {"question": "How long is the contract and does it renew automatically?", "relevant_sections": ["2"], "answerable": true, "risk_category": "auto_renewal"},
+  {"question": "What happens if we pay an invoice late?", "relevant_sections": ["3"], "answerable": true, "risk_category": "payment_penalty"},
+  {"question": "Can we end the agreement early without a reason?", "relevant_sections": ["4"], "answerable": true, "risk_category": "termination"},
+  {"question": "How many years does the confidentiality obligation last?", "relevant_sections": ["5"], "answerable": true},
+  {"question": "Who owns the reports and code that are delivered?", "relevant_sections": ["6"], "answerable": true, "risk_category": "ip_assignment"},
+  {"question": "Is the provider's liability capped?", "relevant_sections": ["7"], "answerable": true, "risk_category": "liability_cap"},
+  {"question": "Is anyone's liability unlimited?", "relevant_sections": ["7"], "answerable": true, "risk_category": "uncapped_liability"},
+  {"question": "Can we hire the provider's staff?", "relevant_sections": ["8"], "answerable": true},
+  {"question": "How fast must a data breach be reported?", "relevant_sections": ["9"], "answerable": true},
+  {"question": "Which law governs the contract and where are disputes heard?", "relevant_sections": ["10"], "answerable": true},
+  {"question": "What is the monthly fee?", "relevant_sections": ["3"], "answerable": true},
+  {"question": "Does the provider have to carry professional indemnity insurance?", "relevant_sections": [], "answerable": false},
+  {"question": "What is the warranty period for the software?", "relevant_sections": [], "answerable": false}
+]

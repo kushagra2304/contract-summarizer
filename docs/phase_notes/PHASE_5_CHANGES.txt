@@ -1,0 +1,156 @@
+PHASE 5 - STRUCTURED RISK ANALYSIS AND MAP-REDUCE SUMMARIES
+============================================================
+
+GOAL
+----
+1. Risks: replace free text + the NO_RISKS token with a typed report per
+   clause (category, severity, affected party, exact quote, explanation,
+   question to ask). Filterable, countable, verifiable, measurable.
+2. Summary: replace "whole contract in one call, cut at 24,000 characters"
+   with map-reduce, so every clause of any length of contract is read.
+
+Study-guide days practised: 15 (few-shot examples, rubrics), 16 (structured
+output, Pydantic), 18 (schema validation), 19 (batching), 20/23 (map-reduce
+over chunks).
+
+
+RISKS
+-----
+app/schemas.py
+  + RiskCategory: a Literal of 16 fixed names (uncapped_liability, indemnity,
+    termination, auto_renewal, payment_penalty, non_compete, confidentiality,
+    ip_assignment, governing_law_jurisdiction, dispute_resolution,
+    unilateral_change, data_protection, ambiguous_language, prompt_injection,
+    liability_cap, other).
+    WHY a closed list: the UI can count and filter, and Phase 7 can compare
+    with expert CUAD labels. Pydantic rejects any other value, which triggers
+    the repair retry (app/structured.py).
+  + Severity: "low" | "medium" | "high".
+  + RiskFinding: category, severity, affected_party (<= 60 chars), quote,
+    explanation, question_to_ask.
+  + ClauseRiskReport: has_risk + findings.
+
+app/prompts/risk_v2.md  (risk_v1.md kept as history)
+  - Defines every category in one line, so the model and you agree on meaning.
+  - Severity RUBRIC (high = big money / lost rights / long lock-in; medium =
+    one-sided but limited; low = worth clarifying). WHY: without anchors,
+    models rate inconsistently; a rubric makes "high" mean the same each time.
+  - "Standard, balanced wording is not a risk": reduces false alarms on
+    definitions and boilerplate.
+  - Three few-shot examples described IN WORDS (not JSON). WHY words: prompt
+    files must not contain { } (template variables). The examples calibrate
+    severity: unlimited liability = high; 5% per week interest = high (about
+    260% a year); Indian law between Indian parties = no risk.
+  - A "prompt_injection" category: text aimed at an AI becomes a visible
+    finding instead of a silent attack.
+
+app/chains/risk_chain.py  (rewritten)
+  - RISK_PROMPT_VERSION = "risk_v2" (part of the cache key).
+  - build_risk_chain() = with_format_instructions(risk_v2, "<clause>...")
+    -> build_structured_chain(prompt, ClauseRiskReport).
+  - has_risks() and NO_RISKS_TOKEN are gone: no more string matching.
+
+app/api/routes.py  - risks()
+  - cache key "risks:risk_v2": a new prompt version never returns old results.
+  - abatch over all clauses (parallel, order kept, return_exceptions=True).
+  - has_risks = bool(findings): if the model says has_risk=true but lists
+    nothing (or the reverse), we trust what it actually listed.
+  - _risks_response(): counts findings by severity -> counts_by_severity.
+
+app/api/schemas.py
+  + RiskFindingOut(RiskFinding) with verified (Phase 6 fills it)
+  ~ RiskItem: ClauseInfo + original + has_risks + findings + error
+  ~ RisksResponse: + counts_by_severity, e.g. {"high": 2, "medium": 3, "low": 1}
+
+
+SUMMARY (MAP-REDUCE)
+--------------------
+app/schemas.py
+  + ClauseFacts (MAP output): parties, dates_and_duration, money, obligations,
+    termination, other_notable - each a list of short phrases.
+  + ContractSummary (REDUCE output): overview, parties, duration, payment,
+    obligations, termination, notable_points, not_mentioned.
+
+app/prompts/summary_map_v1.md
+  - extract short facts (< 25 words), keep numbers/dates exactly, obligations
+    as "Party: duty", leave fields empty when not stated.
+app/prompts/summary_reduce_v1.md
+  - write only from the facts, "Not stated" for missing topics, mention
+    conflicts instead of choosing, at most 6 notable points, not_mentioned
+    chosen from a fixed list of standard contract topics.
+
+app/chains/summarize_chain.py  (rewritten)
+  - build_map_chain(), build_reduce_chain(): structured chains.
+  - group_clauses(clauses, max_chars): packs consecutive clauses into groups of
+    ~SUMMARY_GROUP_CHARS (6,000). WHY: 60 tiny calls repeat the prompt 60
+    times; 10 medium calls are cheaper and faster. Order is kept, so related
+    neighbours stay together. A single clause longer than the limit still gets
+    its own group.
+  - merge_facts(parts): combines all MAP results IN CODE: keeps order, removes
+    case-insensitive duplicates, caps each list at 15 items. WHY no LLM here:
+    deterministic, free, and keeps the REDUCE input small even for 200 pages.
+  - facts_to_text(): the merged facts as compact JSON for the REDUCE prompt.
+
+app/api/routes.py  - summary()
+  - clauses from Qdrant -> group_clauses -> MAP with abatch (parallel) ->
+    merge_facts -> REDUCE (one call).
+  - Here return_exceptions is NOT used: one failed group fails the summary
+    (502). WHY: a summary silently missing part of the contract is worse than
+    an error with a Retry button.
+  - Code-level safety net: if the merged facts have no termination or money
+    facts at all, "termination" / "payment terms" are added to not_mentioned
+    even if the model forgot. Absence detected by code is reliable.
+  - cached under "summary:v2".
+
+app/config.py
+  + summary_group_chars = 6000
+  - max_context_chars removed: nothing sends the whole contract any more.
+  + env_ignore_empty=True in model_config: a line like "RERANK_MIN_SCORE="
+    in .env means "use the default" instead of crashing on "" as a number.
+    (Found while testing .env.example.)
+
+app/api/main.py
+  ~ chains: "summarize" replaced by "summary_map" and "summary_reduce".
+
+
+TESTS
+-----
+tests/test_summary.py (new)
+  - groups respect size and order; a huge clause still gets a group;
+    merge_facts de-duplicates case-insensitively and keeps order.
+tests/test_api.py
+  + fake_risk (flags "without notice"), fake_map, fake_reduce
+  + risks returns findings and counts_by_severity == {"high": 1, ...}
+  + summary is map-reduce, reads all 4 clauses, second call is cached.
+
+
+FRONTEND
+--------
+frontend/lib/types.ts
+  + Severity, RiskFinding, RiskItem, RisksResponse (counts_by_severity),
+    ContractSummary, SummaryResponse (clause_count, map_calls).
+frontend/components/ResultViews.tsx  (now "use client")
+  - SummaryResult: overview, a two-column grid (parties, duration, payment,
+    termination), obligations, "Worth noticing", "Not covered by this
+    contract", and "Built from all N clauses in M parts".
+  - RisksResult: severity counts as coloured badges; a "Show: all / medium and
+    high / high only" select (useState - view state, not data); clauses sorted
+    with the most severe first; each Finding shows a severity badge, category,
+    affected party, the quote, explanation and "Ask: ...".
+    SEVERITY_RANK maps high=0, medium=1, low=2 so filtering and sorting are
+    simple number comparisons.
+
+
+HOW TO VERIFY
+-------------
+- pytest
+- Real run: open Red flags -> Run. Switch the filter to "high only".
+  Open Summary -> Run on a long contract: "Built from all N clauses".
+
+
+LIMITATIONS
+-----------
+- Structured output from Mistral-7B via the Hugging Face text endpoint can be
+  unreliable; failed clauses show as errors with Retry. A provider with native
+  structured output (Groq, OpenAI...) makes this much more robust.
+- Severity is the model's judgment guided by the rubric; Phase 7 measures it.

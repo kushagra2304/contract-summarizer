@@ -1,0 +1,12 @@
+# Keep secrets, data and heavy folders out of the build context.
+.env
+data/
+frontend/
+_old_v1/
+eval/
+tests/
+docs/
+.venv/
+venv/
+**/__pycache__/
+.git/

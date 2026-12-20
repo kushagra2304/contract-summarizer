@@ -1,0 +1,45 @@
+# Run the whole app with one command (Phase 8):
+#   docker compose up --build
+# then open http://localhost:3000
+#
+# Three services:
+#   qdrant   - the vector database as a real server (instead of local mode)
+#   api      - FastAPI backend; reads secrets from .env
+#   frontend - Next.js
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.20.3      # same minor version as qdrant-client 1.20
+    volumes:
+      - qdrant_data:/qdrant/storage      # vectors survive container restarts
+    # No "ports:" - only the api talks to Qdrant, over Docker's internal network.
+
+  api:
+    build: .
+    env_file: .env                       # HUGGINGFACEHUB_API_TOKEN etc. Never baked into the image.
+    environment:
+      QDRANT_URL: http://qdrant:6333     # service name = hostname inside the network
+      SQLITE_PATH: /srv/data/app.db
+      CORS_ORIGINS: '["http://localhost:3000"]'
+    volumes:
+      - api_data:/srv/data               # SQLite database survives restarts
+    ports:
+      - "8000:8000"
+    depends_on:
+      - qdrant
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        # Seen by the USER'S BROWSER, so it is localhost, not http://api:8000.
+        NEXT_PUBLIC_API_URL: http://localhost:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  qdrant_data:
+  api_data:

@@ -1,0 +1,144 @@
+PHASE 6 - GUARDRAILS
+====================
+
+GOAL
+----
+Layered checks at four points, because no single check stops every failure
+(defence in depth, Day 16 and Day 33, OWASP Top 10 for LLM apps):
+  1. UPLOAD/DOCUMENT: hidden text removed, injection-like text flagged,
+     "is this a contract?" warning, personal data mapped for masking.
+  2. QUESTION: injection attempts refused (400), advice requests get a notice.
+  3. MODEL INPUT: personal data masked before any LLM call.
+  4. MODEL OUTPUT: every quote verified against its clause; unverifiable
+     answers replaced; output unmasked for display; safe rendering (done in
+     Phase 0's Markdown.tsx).
+
+
+NEW FILES (app/guardrails/)
+---------------------------
+
+pii.py - personal data masking
+  - PATTERNS, IN ORDER: EMAIL, GSTIN, PAN, IFSC, ACCOUNT (only after a
+    keyword like "account no:" / "a/c"), AADHAAR, PHONE (Indian mobile, with
+    optional +91 or 0).
+    WHY the order: a GSTIN contains a PAN inside it (27ABCDE1234F1Z5), so
+    GSTIN must be masked first; account numbers are found by keyword before
+    the generic 12-digit Aadhaar pattern can grab them.
+  - build_pii_map(text): runs each pattern; every UNIQUE value gets a numbered
+    placeholder (<PAN_1>, <PAN_2>...). After each pattern, found values are
+    replaced in a working copy, so later patterns can't re-detect them.
+    The map is built ONCE per document at upload and stored in SQLite
+    (documents.pii_map), so the same value always gets the same placeholder
+    in every call (the model sees a consistent "<PAN_1>").
+  - mask(): replaces originals with placeholders, longest originals first.
+  - unmask() / unmask_obj(): placeholders back to originals, recursively
+    through dicts/lists (used on model_dump() of structured outputs).
+  - WHY: the LLM provider is a third party (OWASP LLM02, India's DPDP Act).
+    Embeddings run locally (Phase 2), so indexing never needs masking.
+  - LIMITATION: names and addresses are NOT masked (that needs an NER model,
+    e.g. Microsoft Presidio + spaCy).
+
+injection.py - prompt-injection detection
+  - INJECTION_PATTERNS: "ignore previous instructions", "you are now an AI",
+    "system prompt", "reveal your prompt", "act as an AI/assistant",
+    "tell the user ... safe / no risks", "do not flag this clause", chat
+    template tokens ([INST], <|im_start|>).
+    Each is deliberately NARROW so normal contract wording doesn't match:
+    "the Agent shall act as the exclusive distributor" and "show the Client
+    the installation instructions" are tested to stay unflagged.
+  - find_injection(text) -> list of suspicious snippets.
+
+input_guards.py
+  - GuardrailViolation: a refusal whose message is safe to show users.
+  - check_question(): injection -> raise (the route returns 400 BEFORE any
+    retrieval or LLM call, so attacks cost nothing). "should I sign", "can I
+    sue", "is this contract fair"... -> returns ADVICE_NOTICE ("explains what
+    the contract says, not legal advice"); the answer is still given.
+
+output_guards.py
+  - _norm(): lowercase, curly quotes -> straight, dashes, collapse spaces,
+    strip surrounding punctuation. Models change these harmlessly.
+  - quote_is_supported(quote, source_text): exact substring after
+    normalization, else rapidfuzz.partial_ratio >= 90 (best-matching substring
+    similarity). Quotes shorter than 12 characters must match exactly.
+    WHY: a quote with a changed comma passes; an invented sentence fails.
+
+
+CHANGED FILES
+-------------
+
+app/ingestion/parser.py
+  + _is_hidden(span): font size < 2 pt, fully transparent (alpha 0), or
+    near-white colour (all RGB channels >= 240).
+  + _visible_text(page): extracts in "dict" mode (every span with its font
+    size and colour), keeps visible spans, collects hidden ones.
+    WHY: hidden text is the classic way to plant an injection in a document a
+    human signs without seeing it. It is REMOVED from the analysis and
+    reported as a warning naming the pages.
+  + _join_lines(): "dict" mode ignores PyMuPDF's de-hyphenation flag (a
+    regression caught by re-running the Phase 1 test contract), so lines are
+    re-joined by hand: "termi-" + "nation" -> "termination", only when the
+    next line starts lowercase ("Non-" + "Disclosure" keeps its hyphen).
+
+app/ingestion/pipeline.py
+  + scans every clause with find_injection(); warns with the clause labels.
+    (The risk prompt also has a "prompt_injection" category, so such text
+    shows up as a finding too.)
+  + looks_like_contract(): at least 8 distinct contract words (agreement,
+    party, shall, terminate, liability, governing law...) in the first 50,000
+    characters; otherwise a WARNING (never a rejection). Free and instant,
+    unlike an LLM classifier.
+
+app/documents.py
+  + pii_map=build_pii_map(full_text) at ingestion (if PII_MASKING_ENABLED).
+
+app/config.py      + pii_masking_enabled = True
+app/api/schemas.py + AskResponse.notice
+
+app/api/routes.py
+  - _run_per_clause(chain, clauses, pii_map, ...): masks every clause.
+  - simplify: output unmasked.
+  - risks: each finding's quote verified against the MASKED clause text (what
+    the model saw), then unmask_obj() for display; verified flag set.
+  - summary: groups masked before MAP; the final ContractSummary unmasked.
+  - ask:
+      0. check_question() -> 400 or a notice
+      1. history and question masked for the rewrite; rewrite output unmasked
+         before search (embeddings use original text)
+      4. sources masked (model_copy with masked text) before format_sources
+      5. each citation: verified = quote_is_supported(quote, masked source);
+         if found=true but NO citation verifies -> found=false and "I couldn't
+         verify an answer in the contract text". An unverifiable legal answer
+         is worse than an honest "couldn't verify".
+      The notice is not cached (it depends on the wording of each question).
+
+frontend/lib/types.ts, AskPanel.tsx
+  + notice shown under the answer in an amber box.
+  (CitationOut.verified and RiskFinding.verified were already shown as
+  "quote not found in clause" since Phases 3 and 5.)
+
+
+TESTS (tests/test_guardrails.py, 22 tests + 4 API tests)
+--------------------------------------------------------
+  - PII: every identifier type masked; unmask restores the exact text; one
+    placeholder per unique value; GSTIN not split into a PAN; keyword stays.
+  - Injection: 6 attack phrasings detected; 5 normal contract sentences NOT
+    flagged (false positives matter as much as misses).
+  - Questions: injection raises; "Should I sign" gets the notice; normal passes.
+  - Quotes: exact, curly-quote/spacing variants pass; invented and short
+    absent quotes fail.
+  - Hidden text: white 10-pt and 1-pt text removed, warning produced.
+  - looks_like_contract: contract yes, recipe no.
+  - API: injection question -> 400; advice -> notice; a fake model that
+    invents a quote -> found=false and verified=false; PII never appears in
+    what the model receives, but the user sees it unmasked.
+  Run these after EVERY prompt or model change: guardrails break silently.
+
+
+LIMITATIONS
+-----------
+- Regex-based PII and injection detection are first layers, not complete
+  solutions. Next steps: Presidio for names, a classifier such as Llama
+  Prompt Guard for injections.
+- X-User-Id is still not authentication (Phase 2 notes).
+- Rate limiting and cost limits arrive in Phase 8.

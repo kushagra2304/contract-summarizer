@@ -6,9 +6,10 @@ timeouts and an optional fallback. Swapping providers becomes a .env change
 (provider abstraction, Day 18).
 """
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.runnables import Runnable
+from langchain_core.runnables import Runnable, RunnableConfig, RunnableLambda
 
 from app.config import Settings, get_settings
+from app.reliability import CircuitBreaker
 
 
 def _build_chat_model(provider: str, model: str, settings: Settings) -> BaseChatModel:
@@ -70,6 +71,48 @@ def _with_retry(model: BaseChatModel, provider: str, settings: Settings) -> Runn
     )
 
 
+_BREAKERS: dict[str, CircuitBreaker] = {}
+
+
+def breaker_for(provider: str, model: str) -> CircuitBreaker:
+    """One circuit breaker per provider/model, shared by every chain (Phase 8)."""
+    key = f"{provider}/{model}"
+    if key not in _BREAKERS:
+        s = get_settings()
+        _BREAKERS[key] = CircuitBreaker(key, s.circuit_failure_threshold, s.circuit_reset_s)
+    return _BREAKERS[key]
+
+
+def guard(runnable: Runnable, breaker: CircuitBreaker) -> Runnable:
+    """Wrap a model so every call goes through the circuit breaker.
+
+    Order matters: guard(retry(model)). One FAILED REQUEST (after all its
+    retries) counts as one failure; when the breaker is open the call fails at
+    once with CircuitOpenError, which .with_fallbacks() catches -> fallback.
+    """
+    def call(inputs, config: RunnableConfig):
+        breaker.before_call()
+        try:
+            out = runnable.invoke(inputs, config)
+        except Exception:
+            breaker.record_failure()
+            raise
+        breaker.record_success()
+        return out
+
+    async def acall(inputs, config: RunnableConfig):
+        breaker.before_call()
+        try:
+            out = await runnable.ainvoke(inputs, config)
+        except Exception:
+            breaker.record_failure()
+            raise
+        breaker.record_success()
+        return out
+
+    return RunnableLambda(call, afunc=acall, name=f"breaker[{breaker.name}]")
+
+
 def get_llm() -> Runnable:
     """Return the model chains should use: primary (+ retries) and optional fallback.
 
@@ -84,6 +127,7 @@ def get_llm() -> Runnable:
     """
     s = get_settings()
     primary = _with_retry(_build_chat_model(s.primary_provider, s.primary_model, s), s.primary_provider, s)
+    primary = guard(primary, breaker_for(s.primary_provider, s.primary_model))
 
     if s.fallback_provider and s.fallback_model:
         fallback = _with_retry(

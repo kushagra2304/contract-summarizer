@@ -1,0 +1,33 @@
+SERVICES AGREEMENT
+
+This Services Agreement is made between Acme Analytics Private Limited ("Provider") and Northwind Retail LLP ("Client").
+
+1. Definitions
+"Services" means the data analytics services described in Schedule A. "Deliverables" means all reports, dashboards and code produced by Provider for Client.
+
+2. Term
+This Agreement starts on 1 January 2026 and continues for twelve (12) months. It renews automatically for successive one-year terms unless either party gives written notice of non-renewal at least ninety (90) days before the end of the current term.
+
+3. Fees and Payment
+Client shall pay a monthly fee of INR 4,00,000. Invoices are payable within thirty (30) days. Late payments carry interest at two percent (2%) per month until paid in full.
+
+4. Termination
+Either party may terminate this Agreement for convenience on sixty (60) days' written notice. Either party may terminate immediately if the other party commits a material breach and fails to cure it within fifteen (15) days of notice.
+
+5. Confidentiality
+Each party shall keep the other party's Confidential Information secret during the term and for five (5) years after it ends.
+
+6. Intellectual Property
+All Deliverables, and all intellectual property rights in them, shall vest in and be owned by Provider. Client receives a non-exclusive licence to use the Deliverables for its internal business.
+
+7. Limitation of Liability
+Provider's total liability under this Agreement shall not exceed the fees paid by Client in the three (3) months before the claim. Client's liability for breach of Clause 5 is unlimited.
+
+8. Non-Solicitation
+During the term and for twelve (12) months after, Client shall not hire or solicit any employee of Provider.
+
+9. Data Protection
+Provider shall process personal data only on Client's documented instructions and shall notify Client of any personal data breach within seventy-two (72) hours.
+
+10. Governing Law and Disputes
+This Agreement is governed by the laws of India. Disputes shall be resolved by arbitration in Mumbai under the Arbitration and Conciliation Act, 1996.

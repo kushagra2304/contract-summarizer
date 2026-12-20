@@ -2,10 +2,22 @@
 
 Run all tests from the project root:   pytest
 """
-import pymupdf
-import pytest
+import os
 
-from app.schemas import PageText
+# Tests never touch your real data/ folder or need a real token: storage runs
+# in memory. Set before any app module reads the settings.
+os.environ.update(
+    SQLITE_PATH=":memory:",
+    QDRANT_PATH=":memory:",
+    HUGGINGFACEHUB_API_TOKEN=os.environ.get("HUGGINGFACEHUB_API_TOKEN", "hf_test_dummy"),
+    LANGSMITH_TRACING="false",
+    RATE_LIMIT_BURST="1000",   # tests fire many requests quickly; one test lowers it on purpose
+)
+
+import pymupdf  # noqa: E402
+import pytest  # noqa: E402
+
+from app.schemas import PageText  # noqa: E402
 
 
 def make_pdf(pages: list[list[str]]) -> bytes:

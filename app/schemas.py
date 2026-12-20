@@ -34,6 +34,10 @@ class Clause(BaseModel):
     heading: str = Field(default="", description='"Termination for Cause", or ""')
     page_start: int = Field(ge=1)
     page_end: int = Field(ge=1)
+    section_id: str = Field(
+        default="",
+        description='"<doc_id>:s<n>": shared by all parts of one split clause (parent-child retrieval)',
+    )
     part: int = Field(default=1, ge=1, description="Which piece of a split clause")
     parts: int = Field(default=1, ge=1, description="How many pieces the clause was split into")
     text: str
@@ -74,3 +78,72 @@ class ParsedDocument(BaseModel):
     clauses: list[Clause]
     split_method: SplitMethod
     warnings: list[str] = []
+
+
+# --- Phase 3: grounded answers -----------------------------------------------
+class Citation(BaseModel):
+    """One piece of evidence for an answer."""
+
+    source_id: str = Field(description='The id of the source used, exactly as given, e.g. "S2"')
+    quote: str = Field(description="Exact words copied from that source that support the answer (max 40 words)")
+
+
+class Answer(BaseModel):
+    """What the Q&A model must return. Validated by Pydantic before we use it."""
+
+    found: bool = Field(description="false if the sources do not contain the answer")
+    answer: str = Field(description="Plain-English answer for a non-lawyer, 1-5 sentences")
+    citations: list[Citation] = Field(default_factory=list, description="Evidence for every claim; empty if found is false")
+
+
+# --- Phase 5: structured risk analysis ---------------------------------------
+# A closed list of categories instead of free text. WHY: findings can be
+# counted, filtered and compared with expert labels (CUAD, Phase 7).
+RiskCategory = Literal[
+    "uncapped_liability", "liability_cap", "indemnity", "termination", "auto_renewal",
+    "payment_penalty", "non_compete", "confidentiality", "ip_assignment",
+    "governing_law_jurisdiction", "dispute_resolution", "unilateral_change",
+    "data_protection", "ambiguous_language", "prompt_injection", "other",
+]
+Severity = Literal["low", "medium", "high"]
+
+
+class RiskFinding(BaseModel):
+    category: RiskCategory
+    severity: Severity
+    affected_party: str = Field(max_length=60, description='Who bears the risk, as named in the contract, or "both" / "unclear"')
+    quote: str = Field(description="Exact risky words copied from the clause (max 40 words)")
+    explanation: str = Field(description="Why this is risky, in plain English, max 60 words")
+    question_to_ask: str = Field(description="One question the reader could raise before signing")
+
+
+class ClauseRiskReport(BaseModel):
+    """What the risk model returns for ONE clause."""
+
+    has_risk: bool = Field(description="true if the clause contains at least one risk")
+    findings: list[RiskFinding] = Field(default_factory=list, description="Empty when has_risk is false")
+
+
+# --- Phase 5: map-reduce summary -------------------------------------------
+class ClauseFacts(BaseModel):
+    """MAP step: facts extracted from a group of clauses. Short phrases, not essays."""
+
+    parties: list[str] = Field(default_factory=list, description="Parties and their roles")
+    dates_and_duration: list[str] = Field(default_factory=list, description="Start date, term, renewal, deadlines")
+    money: list[str] = Field(default_factory=list, description="Amounts, payment schedule, late fees, penalties")
+    obligations: list[str] = Field(default_factory=list, description='Key duties, as "Party: duty"')
+    termination: list[str] = Field(default_factory=list, description="How and when the contract can end, notice periods")
+    other_notable: list[str] = Field(default_factory=list, description="Liability, indemnity, IP, confidentiality, disputes, anything unusual")
+
+
+class ContractSummary(BaseModel):
+    """REDUCE step: the final summary shown to the user."""
+
+    overview: str = Field(description="2-3 sentences: what this contract is and between whom")
+    parties: list[str] = Field(default_factory=list)
+    duration: str = Field(description='Term, start date and renewal, or "Not stated"')
+    payment: str = Field(description='Amounts, schedule and penalties, or "Not stated"')
+    obligations: list[str] = Field(default_factory=list, description='"Party: duty" items')
+    termination: str = Field(description='How each party can end it and with what notice, or "Not stated"')
+    notable_points: list[str] = Field(default_factory=list, description="Unusual or one-sided terms worth attention")
+    not_mentioned: list[str] = Field(default_factory=list, description="Standard topics the contract does not cover")

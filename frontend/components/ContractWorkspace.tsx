@@ -18,6 +18,7 @@ import type {
   TaskState,
 } from "@/lib/types";
 import AskPanel from "./AskPanel";
+import DocumentList from "./DocumentList";
 import { ClausesResult, RisksResult, SimplifyResult, SummaryResult } from "./ResultViews";
 import TaskPanel from "./TaskPanel";
 import UploadPanel from "./UploadPanel";
@@ -61,9 +62,8 @@ export default function ContractWorkspace() {
       setState({ status: "done", data: await call(docId) });
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
-        // The backend keeps documents in memory until Phase 2, so a server
-        // restart forgets them. Send the user back to upload instead of a dead end.
-        openDocument(null, "The server restarted and forgot this document. Please upload it again.");
+        // The document was deleted (or belongs to another browser's user id).
+        openDocument(null, "This document no longer exists. Please upload it again.");
         return;
       }
       setState({ status: "error", error: errorMessage(err) });
@@ -71,6 +71,16 @@ export default function ContractWorkspace() {
   }
 
   function handleUploaded(info: DocumentInfo) {
+    // From the saved-documents list a document may still be processing or
+    // may have failed (Phase 8 background processing).
+    if (info.status === "processing") {
+      openDocument(null, `"${info.filename}" is still being processed. Try again in a few seconds.`);
+      return;
+    }
+    if (info.status === "failed") {
+      openDocument(null, `"${info.filename}" could not be processed: ${info.error ?? "unknown error"}`);
+      return;
+    }
     openDocument(info);
     // The clause list costs no LLM calls, so load it straight away. This runs
     // in an event handler (after the upload finished), not in a useEffect.
@@ -82,6 +92,7 @@ export default function ContractWorkspace() {
       <div className="space-y-4">
         {notice && <p className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-950 dark:text-amber-200">{notice}</p>}
         <UploadPanel onUploaded={handleUploaded} />
+        <DocumentList onOpen={handleUploaded} />
       </div>
     );
   }
@@ -96,7 +107,7 @@ export default function ContractWorkspace() {
             <p className="text-xs text-zinc-500">
               {doc.page_count} pages · {doc.clause_count} {doc.split_method === "clauses" ? "clauses" : "sections"} ·{" "}
               {doc.characters.toLocaleString()} characters
-              {doc.already_uploaded && " · seen before, cached results reused"}
+              {doc.already_uploaded && " · saved earlier, stored results reused"}
             </p>
           </div>
           <button onClick={() => openDocument(null)} className="text-sm text-zinc-600 underline hover:text-zinc-900 dark:text-zinc-400">
@@ -151,7 +162,7 @@ export default function ContractWorkspace() {
       {tab === "summary" && (
         <TaskPanel
           title="Summary"
-          description="Parties, duration, money, obligations and termination at a glance."
+          description="Parties, duration, money, obligations and termination, built from every clause."
           state={summary}
           onRun={() => run(docId, api.summary, setSummary)}
           loadingText="Summarizing..."
@@ -162,7 +173,7 @@ export default function ContractWorkspace() {
       {tab === "risks" && (
         <TaskPanel
           title="Red flags"
-          description="Risky, one-sided or vague wording, clause by clause."
+          description="Risky, one-sided or vague wording, clause by clause, with severity."
           state={risks}
           onRun={() => run(docId, api.risks, setRisks)}
           loadingText={`Checking ${doc.clause_count} clauses for risks...`}

@@ -1,8 +1,18 @@
-// How each task's result is displayed. Pure display components: they receive
-// data as props and hold no state, which makes them easy to read and test.
-import type { ReactNode } from "react";
+"use client";
+// How each task's result is displayed. Mostly pure display components: they
+// receive data as props. RisksResult keeps one small piece of UI state (the
+// severity filter), which belongs to the view, not to the data.
+import { useState, type ReactNode } from "react";
 import Markdown from "./Markdown";
-import type { ClauseInfo, ClauseText, RisksResponse, SimplifyResponse, SummaryResponse } from "@/lib/types";
+import type {
+  ClauseInfo,
+  ClauseText,
+  RiskFinding,
+  RisksResponse,
+  Severity,
+  SimplifyResponse,
+  SummaryResponse,
+} from "@/lib/types";
 
 function Note({ children }: { children: ReactNode }) {
   return <p className="mb-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-950 dark:text-amber-200">{children}</p>;
@@ -64,45 +74,130 @@ export function SimplifyResult({ data }: { data: SimplifyResponse }) {
   );
 }
 
-export function SummaryResult({ data }: { data: SummaryResponse }) {
+// ---------------------------------------------------------------- Summary
+function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div>
-      {data.truncated && <Note>Only the start of this long contract was summarized. Full-length summaries arrive in Phase 5.</Note>}
-      <div className="rounded-lg border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900">
-        <Markdown>{data.summary}</Markdown>
+      <h3 className="text-xs font-semibold uppercase text-zinc-500">{label}</h3>
+      <div className="mt-1 text-sm">{children}</div>
+    </div>
+  );
+}
+
+function List({ items }: { items: string[] }) {
+  if (items.length === 0) return <span className="text-zinc-500">Not stated</span>;
+  return (
+    <ul className="list-disc space-y-1 pl-5">
+      {items.map((x) => (
+        <li key={x}>{x}</li>
+      ))}
+    </ul>
+  );
+}
+
+export function SummaryResult({ data }: { data: SummaryResponse }) {
+  const s = data.summary;
+  return (
+    <div className="space-y-5 rounded-lg border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900">
+      <p className="text-sm">{s.overview}</p>
+      <div className="grid gap-5 md:grid-cols-2">
+        <Field label="Parties"><List items={s.parties} /></Field>
+        <Field label="Duration">{s.duration}</Field>
+        <Field label="Payment">{s.payment}</Field>
+        <Field label="Termination">{s.termination}</Field>
       </div>
+      <Field label="Key obligations"><List items={s.obligations} /></Field>
+      {s.notable_points.length > 0 && <Field label="Worth noticing"><List items={s.notable_points} /></Field>}
+      {s.not_mentioned.length > 0 && (
+        <Field label="Not covered by this contract">
+          <p className="text-zinc-600 dark:text-zinc-400">{s.not_mentioned.join(" · ")}</p>
+        </Field>
+      )}
+      <p className="text-xs text-zinc-500">
+        Built from all {data.clause_count} clauses in {data.map_calls} parts (map-reduce).
+      </p>
+    </div>
+  );
+}
+
+// ------------------------------------------------------------------ Risks
+const SEVERITY_STYLE: Record<Severity, string> = {
+  high: "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300",
+  medium: "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300",
+  low: "bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300",
+};
+const SEVERITY_RANK: Record<Severity, number> = { high: 0, medium: 1, low: 2 };
+
+function Finding({ f }: { f: RiskFinding }) {
+  return (
+    <div className="space-y-1 text-sm">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className={`rounded px-2 py-0.5 text-xs font-semibold uppercase ${SEVERITY_STYLE[f.severity]}`}>{f.severity}</span>
+        <span className="font-medium">{f.category.replaceAll("_", " ")}</span>
+        <span className="text-xs text-zinc-500">affects {f.affected_party}</span>
+        {!f.verified && <span className="text-xs text-amber-700">quote not found in clause</span>}
+      </div>
+      <blockquote className="border-l-2 border-zinc-300 pl-3 italic text-zinc-600 dark:border-zinc-700 dark:text-zinc-400">{f.quote}</blockquote>
+      <p>{f.explanation}</p>
+      <p className="text-zinc-600 dark:text-zinc-400">Ask: {f.question_to_ask}</p>
     </div>
   );
 }
 
 export function RisksResult({ data }: { data: RisksResponse }) {
+  const [minSeverity, setMinSeverity] = useState<Severity>("low");
   const failed = data.items.filter((i) => i.error);
-  const flagged = data.items.filter((i) => i.has_risks);
+  // Keep clauses with at least one finding at or above the chosen severity,
+  // most severe clauses first.
+  const visible = data.items
+    .map((item) => ({
+      item,
+      findings: item.findings.filter((f) => SEVERITY_RANK[f.severity] <= SEVERITY_RANK[minSeverity]),
+    }))
+    .filter((x) => x.findings.length > 0)
+    .sort((a, b) => Math.min(...a.findings.map((f) => SEVERITY_RANK[f.severity])) - Math.min(...b.findings.map((f) => SEVERITY_RANK[f.severity])));
+
   return (
     <div className="space-y-3">
-      <p className="text-sm text-zinc-600 dark:text-zinc-400">
-        {flagged.length} of {data.items.length} clauses flagged.
-        {failed.length > 0 && ` ${failed.length} failed — press Retry.`}
-      </p>
-      {flagged.length === 0 && failed.length === 0 && (
+      <div className="flex flex-wrap items-center gap-3 text-sm">
+        <span>
+          {data.flagged_count} of {data.items.length} clauses flagged:
+        </span>
+        {(["high", "medium", "low"] as Severity[]).map((s) => (
+          <span key={s} className={`rounded px-2 py-0.5 text-xs font-semibold ${SEVERITY_STYLE[s]}`}>
+            {data.counts_by_severity[s] ?? 0} {s}
+          </span>
+        ))}
+        <label className="ml-auto text-xs text-zinc-500">
+          Show{" "}
+          <select
+            value={minSeverity}
+            onChange={(e) => setMinSeverity(e.target.value as Severity)}
+            className="rounded border border-zinc-300 bg-transparent px-1 py-0.5 dark:border-zinc-700"
+          >
+            <option value="low">all</option>
+            <option value="medium">medium and high</option>
+            <option value="high">high only</option>
+          </select>
+        </label>
+      </div>
+      {failed.length > 0 && <p className="text-sm text-red-600">{failed.length} clauses failed — press Retry.</p>}
+      {data.flagged_count === 0 && failed.length === 0 && (
         <Note>No risks were flagged. This is a model&apos;s opinion, not a legal review.</Note>
       )}
-      {flagged.map((item) => (
-        <div key={item.index} className="rounded-lg border border-red-200 bg-white p-4 dark:border-red-900 dark:bg-zinc-900">
-          <h3 className="mb-2 text-sm text-red-700 dark:text-red-400">
+      {visible.map(({ item, findings }) => (
+        <div key={item.index} className="space-y-3 rounded-lg border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
+          <h3 className="text-sm">
             <ClauseTitle clause={item} />
           </h3>
-          <Markdown>{item.output ?? ""}</Markdown>
-          <details className="mt-3">
+          {findings.map((f, i) => (
+            <Finding key={i} f={f} />
+          ))}
+          <details>
             <summary className="cursor-pointer text-xs text-zinc-500">Show original text</summary>
             <p className="mt-2 whitespace-pre-wrap text-sm text-zinc-600 dark:text-zinc-400">{item.original}</p>
           </details>
         </div>
-      ))}
-      {failed.map((item) => (
-        <p key={item.index} className="text-sm text-red-600">
-          {item.label} failed: {item.error}
-        </p>
       ))}
     </div>
   );

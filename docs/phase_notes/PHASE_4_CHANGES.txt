@@ -1,0 +1,120 @@
+PHASE 4 - HYBRID SEARCH, RERANKING AND PARENT-CHILD RETRIEVAL
+==============================================================
+
+GOAL
+----
+Find the right clauses more often. Three techniques, each switchable in .env
+so Phase 7 can measure what each one adds:
+  1. Hybrid search: dense (meaning) + BM25 (exact words), fused with RRF.
+  2. Cross-encoder reranking: ~30 candidates -> best 5.
+  3. Parent-child expansion: a hit on part 2 of a split clause brings the
+     whole clause.
+
+Study-guide day practised: 24 (BM25, hybrid, RRF, cross-encoders, two-stage
+retrieval, parent-child), 21 (dense vs sparse), 25 (precision/recall trade-off).
+
+
+HOW HYBRID SEARCH WORKS HERE  (app/retrieval/vector_store.py, search())
+-------------------------------------------------------------------------
+Every point already stores two vectors (Phase 2): "dense" and "bm25".
+mode="hybrid" sends ONE Qdrant query:
+    prefetch = [ dense search, limit 30, with the user/doc filter,
+                 BM25 search,  limit 30, with the user/doc filter ]
+    query    = FusionQuery(RRF)
+RRF (Reciprocal Rank Fusion): each clause gets sum over searches of
+1 / (k + rank). A clause ranked 1st by BM25 and 3rd by dense beats one ranked
+2nd by dense only.
+WHY RRF instead of adding scores: cosine (0..1) and BM25 (unbounded) are on
+different scales; RRF uses only ranks, so no calibration is needed.
+WHY it matters for contracts: users ask "What does Section 14.2 say?" or use
+defined terms ("Confidential Information"); dense vectors are weakest exactly
+there, BM25 strongest. Meaning-based questions ("can they fire me without
+reason?") are where dense wins. Hybrid gets both.
+mode="dense" and mode="sparse" remain available for comparison (Phase 7).
+
+
+NEW FILE: app/retrieval/reranker.py
+-----------------------------------
+  - Reranker Protocol: score(query, texts) -> list[float].
+  - FastEmbedReranker: fastembed's TextCrossEncoder (ONNX, CPU, no PyTorch).
+    Default model Xenova/ms-marco-MiniLM-L-6-v2 (~90 MB, fast). Stronger but
+    ~1 GB and slower: BAAI/bge-reranker-base (set RERANK_MODEL).
+  - get_reranker(): cached, loaded once.
+  WHY a cross-encoder: the embedding model encodes question and clause
+  SEPARATELY (bi-encoder); a cross-encoder reads them TOGETHER, so it can see
+  that "terminate for convenience" is not "terminate for cause". It runs once
+  per pair, so only on a few dozen candidates: two-stage retrieval.
+  Scores are raw logits (higher = more relevant), not probabilities.
+
+
+app/retrieval/retriever.py - the Phase 4 parts
+----------------------------------------------
+  retrieve():
+    1. vectors.search(mode=RETRIEVAL_MODE, limit=RETRIEVAL_CANDIDATES=30)
+    2. if a reranker exists and RERANK_ENABLED: _rerank()
+    3. keep RETRIEVAL_TOP_N=5
+    4. if EXPAND_SPLIT_CLAUSES: _expand()
+    5. label S1..Sn
+  _rerank(): scores text_for_model() of each hit (number + heading + text),
+    sorts by score, and if RERANK_MIN_SCORE is set drops weaker hits.
+    WHY a threshold option: a reranker score is a better "nothing relevant"
+    signal than cosine. It is OFF by default; calibrate it with Phase 7 data
+    first, or it may drop good clauses.
+  _expand(): parent-child retrieval.
+    - collects section_ids of hits that are part of a split clause (parts > 1)
+    - one Qdrant scroll fetches all their parts (vectors.get_sections)
+    - parts are merged into one Clause (text joined, page range min..max,
+      part=1, parts=1)
+    - several hits on the same clause become ONE source (a "seen" set)
+    WHY: search works best on small pieces (precise vectors), but the model
+    should read whole clauses (full context). Small to find, big to read.
+    Note: neighbouring parts overlap by up to CLAUSE_OVERLAP_CHARS, so merged
+    text may repeat a sentence. Harmless for the model; worth knowing.
+
+
+SETTINGS ADDED (app/config.py, .env.example)
+--------------------------------------------
+  RETRIEVAL_MODE=hybrid          dense | sparse | hybrid
+  RETRIEVAL_CANDIDATES=30        stage 1 size (recall)
+  RETRIEVAL_TOP_N=5              stage 2 size (precision, prompt length)
+  RERANK_ENABLED=true
+  RERANK_MODEL=Xenova/ms-marco-MiniLM-L-6-v2
+  RERANK_MIN_SCORE=              empty = no threshold
+  EXPAND_SPLIT_CLAUSES=true
+  QUERY_REWRITE_ENABLED=true     (Phase 3)
+retrieval_mode is typed Literal["dense","sparse","hybrid"], so a typo fails
+at start-up.
+
+
+CHANGED FILES
+-------------
+app/api/main.py   + reranker = get_reranker() only if RERANK_ENABLED (saves a
+                    model load when off) -> Retriever(vectors, reranker, settings)
+app/api/routes.py + the answer cache key includes retrieval mode, rerank on/off
+                    and top N: changing retrieval settings never returns
+                    answers produced with the old settings.
+tests/fakes.py    + FakeReranker (word-overlap score)
+tests/test_retrieval.py
+  - test_rerank_and_top_n: reranked order, top N, S1/S2 labels
+  - test_parent_child_expansion_merges_parts: two parts -> one source with
+    both texts and pages 2-3
+  - test_rerank_threshold_drops_weak_hits
+tests/test_storage.py
+  - dense, sparse and hybrid each find the right clause (parametrized test)
+frontend/components/AskPanel.tsx
+  - "N clauses were searched" list shows each source's relevance (rerank) score.
+
+
+HOW TO VERIFY / EXPERIMENT
+--------------------------
+- Ask a question with an exact clause number ("What does clause 3.2 say?")
+  with RETRIEVAL_MODE=dense, then =hybrid. Compare the sources list.
+- Set RERANK_ENABLED=false and compare which clauses come first.
+- Phase 7's eval/run_retrieval_eval.py measures all of this with numbers.
+
+
+LIMITATIONS
+-----------
+- Reranking 30 candidates on CPU adds roughly 100-500 ms per question
+  (measure it on your machine; Phase 8 logs latency per request).
+- The first start downloads the reranker model (~90 MB).

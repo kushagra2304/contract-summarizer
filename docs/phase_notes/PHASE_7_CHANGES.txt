@@ -1,0 +1,188 @@
+PHASE 7 - EVALUATION AND TRACING
+================================
+
+GOAL
+----
+Replace "it looks right on my test PDF" with numbers (Day 26, Day 34):
+  1. RETRIEVAL: does the right clause come back, and near the top?
+  2. ANSWERS: does the app answer when it should, refuse when it should, and
+     quote the contract correctly?
+  3. RISKS: how many real risks are found, how many alarms are false?
+  4. TRACING: see every prompt, output and latency when something goes wrong.
+  5. CI: the tests run on every push, so the numbers stay comparable.
+
+The one design rule: evaluation must run THE SAME CODE as the API. That is
+why the first change is a refactor (app/qa.py), not a new script.
+
+
+CHANGED: app/api/routes.py  ->  NEW: app/qa.py
+----------------------------------------------
+- The retrieve -> answer -> verify steps of POST /ask moved into
+  app/qa.py: async run_qa(search_query, user_id, doc_ids, pii, qa_chain,
+  retriever, run_config) -> QAResult.
+  QAResult = found, answer, citations (VerifiedCitation: source_id, clause,
+  unmasked quote, verified), sources, model_said_found.
+- The route keeps only HTTP things: question guard (400), rewriting,
+  answer cache, 502 on model failure, building AskResponse.
+- model_said_found is new: what the model claimed BEFORE verification.
+  found=False with model_said_found=True means "downgraded to couldn't
+  verify" - an eval metric that shows how often the model fails to quote.
+- NOT_FOUND / NOT_VERIFIED messages are constants in app/qa.py now.
+- WHY: if the eval script had its own copy of this logic, a fix in one
+  copy would make the numbers describe code nobody runs.
+- No behaviour change: all 72 earlier tests passed unchanged after the move.
+
+routes.py also gained _trace_config(rec, task, prompt_version):
+  {"run_name": "ask", "tags": ["ask", "qa_v2"],
+   "metadata": {"doc_id", "user": sha256(user_id)[:12], "prompt_version"}}
+  passed as the LangChain `config` to every chain call (simplify, risks,
+  summary map + reduce, ask). _run_per_clause() takes it as `trace`.
+  WHY: in LangSmith you can then filter "all risk runs with risk_v2 for
+  this document". The user id is hashed: a trace never needs the raw id.
+
+
+TRACING: app/config.py, NEW app/tracing.py, app/api/main.py, .env.example
+--------------------------------------------------------------------------
+- Settings: langsmith_tracing (False), langsmith_api_key (SecretStr),
+  langsmith_project ("contract-simplifier").
+- app/tracing.py configure_tracing(settings): copies them into os.environ
+  (LANGSMITH_TRACING / _API_KEY / _PROJECT), or sets tracing "false".
+  WHY copy: LangChain reads os.environ, but pydantic-settings reads .env
+  without exporting it. Without this step, tracing silently stays off.
+- Called in the API lifespan (main.py) and by the eval scripts
+  (eval/common.py), so eval runs also appear in LangSmith, tagged "eval".
+- PRIVACY: traces contain what the model saw, which is PII-MASKED text
+  (Phase 6). Clause text itself does go to LangSmith: leave tracing off for
+  contracts you may not share with a third party.
+- No extra dependency: langsmith is already installed with langchain-core.
+
+
+CHANGED: app/ingestion/pipeline.py
+----------------------------------
+- New ingest_text(text, doc_id, filename): the same cleaning + clause
+  splitting as PDFs, for plain text (CUAD contracts are text). One "page".
+- WHY: evaluating retrieval on differently-split text would measure a
+  different pipeline.
+
+
+NEW: eval/ (a package: run with python -m eval.<script> from the project root)
+------------------------------------------------------------------------------
+
+metrics.py - written by hand, every formula visible
+  precision_at_k  share of the top k that is relevant
+  recall_at_k     share of all relevant items found in the top k
+  hit_rate_at_k   1 if anything relevant is in the top k
+  reciprocal_rank 1 / rank of the first relevant hit (mean = MRR)
+  ndcg_at_k       DCG = sum 1/log2(rank+1) over relevant hits, divided by
+                  the best possible DCG -> 0..1; rewards relevant hits HIGH
+  prf(tp, fp, fn) precision, recall, F1
+  Tested against hand-calculated values (tests/test_metrics.py).
+
+dataset.py - one format for all datasets
+  EvalCase: doc_id, question, relevant (gold section_ids), answerable,
+  risk_category, gold_spans.  EvalSet: documents + cases.
+  WHY section_id and not clause_id: parts of one split clause belong to
+  the same section, and the retriever expands parts anyway (Phase 4).
+  load_sample(): eval/sample/ (see below), gold sections given by clause
+  number ("7" -> the section of Clause 7).
+  load_cuad_set(path, max_contracts): see cuad.py. A category with no
+  annotated span becomes an UNANSWERABLE question (correct output: not
+  found). A span that cleaning/splitting lost is skipped, not scored.
+
+cuad.py - CUAD (Contract Understanding Atticus Dataset)
+  - ~510 real contracts, 41 clause types annotated by lawyers, SQuAD JSON.
+  - load_cuad(): reads the JSON; the category comes from the question text
+    with the regex  related to "([^"]+)".
+  - CATEGORY_QUESTIONS: 18 categories rewritten as questions a user would
+    type ("Is liability capped or limited?"). WHY: users don't ask
+    "Highlight the parts related to Cap On Liability".
+  - RISK_MAP: 7 CUAD categories that are risks -> our RiskCategory
+    (Uncapped Liability -> uncapped_liability, Liquidated Damages ->
+    payment_penalty, Ip Ownership Assignment -> ip_assignment, ...).
+  - span_in_clause(): whitespace/case-normalised containment, either way,
+    first 120 chars for long spans (a span can cross a clause split).
+  - The data is NOT downloaded by the code: eval/README.md says where to
+    get it; eval/data/ is git-ignored. Check the licence before reuse.
+
+sample/contract.txt + sample/questions.json - a golden dataset to learn from
+  One 10-clause services agreement and 13 questions: 11 answerable with gold
+  clause numbers, 2 deliberately NOT answerable (insurance, warranty), 6
+  tagged with a risk category. Small enough to read in two minutes, so you
+  can see why each metric moves.
+
+common.py
+  base_args(): --dataset sample|cuad, --cuad PATH, --max-contracts, --fake.
+  build_index(documents, fake): fresh IN-MEMORY Qdrant collection with all
+  eval contracts (never touches your real data/qdrant), real fastembed
+  models or the test fakes with --fake.
+  retriever_for(..., **overrides): a Retriever with some settings changed,
+  via settings.model_copy(update=...) - one index, many configurations.
+
+run_retrieval_eval.py
+  Four configurations: dense, sparse (BM25), hybrid (RRF), hybrid+rerank,
+  each with top_n=k, no expansion, no threshold (score the ranker itself).
+  Duplicated sections removed from the ranking. Prints a table and saves
+  eval/results/retrieval_<dataset>.md/.csv, including ms/query (is the
+  reranker worth its latency?).
+
+run_qa_eval.py
+  Runs app.qa.run_qa for every question (answerable AND unanswerable).
+  Metrics: found accuracy; answerable answered; unanswerable refused;
+  false-answer rate (the dangerous one); retrieval hit; verified-quote rate;
+  citation precision (verified citations that point at a gold section);
+  downgraded rate; optional faithfulness with --judge.
+  --judge: a second structured chain (Faithfulness: faithful, unsupported
+  claims, reason) with prompt eval/prompts/judge_faithfulness_v1.md.
+  WHY optional: doubles cost, and a judge is a model that can be wrong -
+  spot-check its verdicts before trusting the percentage.
+  One failed question is recorded as an error row, not a crash.
+  Saves a summary .md and one CSV row per question: READ THE FAILURES,
+  the rows teach more than the averages.
+
+run_risk_eval.py
+  Runs the risk chain on every clause (abatch with max_concurrency), then
+  per risk category: gold sections vs predicted sections -> P / R / F1.
+  Categories the model predicted that have no labels are listed separately.
+  Low precision = false alarms; low recall = missed risks (worse here).
+
+fakes.py
+  Fake qa / risk chains for --fake: the fake Q&A quotes the first sentence
+  of S1, the fake risk model matches keywords. Only proves the scripts run.
+
+README.md - how to run, datasets, suggested experiments (threshold
+  calibration for RERANK_MIN_SCORE, prompt A/B, model comparison).
+
+
+NEW: tests/test_metrics.py (9 tests; suite now 81)
+--------------------------------------------------
+- metric values checked against hand calculations;
+- every sample question's gold section exists, answerable == has gold;
+- the CUAD loader on a tiny hand-written CUAD-format file;
+- the three scripts run end to end with --fake in a subprocess.
+
+
+NEW: CI workflow  (saved as docs/ci.yml)
+----------------------------------------
+- MOVE IT to .github/workflows/ci.yml for GitHub to run it (the tool that
+  wrote these files is not allowed to write inside .github/).
+- backend job: Python 3.10, pip install, pytest (no keys, no model
+  downloads: all model use in tests is faked).
+- frontend job: Node 22, npm ci, lint, tsc --noEmit, next build.
+
+
+.gitignore: eval/results/ and eval/data/ added.
+
+
+HOW TO TRY IT
+-------------
+  python -m eval.run_retrieval_eval            (downloads the embedding and
+                                                reranker models once)
+  python -m eval.run_qa_eval                   (uses your model + HF token)
+  python -m eval.run_qa_eval --judge
+  python -m eval.run_risk_eval
+  Then open eval/results/.
+
+NOT TESTED HERE
+---------------
+The sandbox can't download models or reach Hugging Face, so only the --fake
+runs were executed. Real-model numbers will differ: that is the point.

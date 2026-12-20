@@ -16,6 +16,14 @@ pydantic-settings==2.11.0
 # PDF parsing (Phase 1). AGPL licence: fine for open-source/personal projects.
 pymupdf==1.28.2              # 2.x needs Python 3.11+
 
+# Vector search (Phase 2): Qdrant client (also runs Qdrant locally, no Docker)
+# and fastembed (dense + BM25 + reranker models on CPU via ONNX, no PyTorch).
+qdrant-client==1.20.1
+fastembed==0.9.1
+
+# Guardrails (Phase 6): fuzzy matching to verify quotes against clause text.
+rapidfuzz==3.14.5
+
 # HTTP API
 fastapi==0.162.5             # 0.163+ needs Python 3.11+
 uvicorn==0.54.0

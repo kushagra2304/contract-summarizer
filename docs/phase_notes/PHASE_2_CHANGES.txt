@@ -1,0 +1,208 @@
+PHASE 2 - EMBEDDINGS, QDRANT AND PERSISTENT STORAGE
+====================================================
+
+GOAL
+----
+Every clause is turned into two vectors (dense meaning + sparse BM25) and stored
+in Qdrant. Document records and computed results move from a Python dict into
+SQLite. Result: documents survive server restarts, each browser sees only its own
+documents, and Phase 3 can search clauses instead of sending whole contracts.
+
+Study-guide days practised: 20 (chunk metadata), 21 (embeddings, cosine,
+normalization, dense vs sparse), 22 (vector DBs, upsert, filters, namespaces).
+
+
+NEW FILES
+---------
+
+app/retrieval/embeddings.py
+  - SparseVec: a small dataclass holding only the non-zero positions of a
+    sparse vector (indices) and their weights (values).
+    WHY: sparse vectors are vocabulary-sized (30k+ dims, almost all zeros);
+    storing only non-zeros is how every engine handles them.
+  - DenseEmbedder / SparseEmbedder (typing.Protocol): describe the methods an
+    embedder must have (embed_documents, embed_query) without tying the code to
+    a library. WHY: tests pass tiny fake embedders; you could swap in an API
+    embedding model by writing one class.
+  - FastEmbedDense: wraps fastembed's TextEmbedding (BAAI/bge-small-en-v1.5,
+    384 dims). Uses passage_embed for documents and query_embed for questions.
+    WHY: some models encode questions and passages differently (asymmetric
+    search); using the right method matters. fastembed runs on ONNX Runtime,
+    so no PyTorch install (~2 GB) is needed and it runs on CPU.
+  - FastEmbedSparse: wraps fastembed's "Qdrant/bm25". Documents get term
+    weights; queries get "this term is present" markers. Qdrant applies IDF.
+  - get_dense_embedder / get_sparse_embedder with @lru_cache: load each model
+    once per process (loading takes 1-2 s; the first run also downloads them).
+
+app/retrieval/vector_store.py
+  - DENSE = "dense", SPARSE = "bm25": names of the two vectors in every point.
+  - ScoredClause: a clause plus its retrieval score (and, from Phase 4, its
+    reranker score).
+  - make_client(): QDRANT_URL set -> connect to a Qdrant server; not set ->
+    "local mode" (Qdrant runs inside Python and saves to data/qdrant/);
+    ":memory:" -> nothing saved (tests).
+    WHY local mode: no Docker needed while learning. Same code works against a
+    server later (Phase 8). Limit: only one process may open the folder.
+  - point_id(user_id, clause_id): uuid5 = a UUID derived deterministically
+    from text. WHY: re-ingesting a document overwrites its points (upsert)
+    instead of duplicating them; including user_id keeps two users' copies of
+    the same file separate.
+  - ensure_collection(): creates the collection once, with
+        dense vectors: size from the model, distance COSINE (bge is trained
+                       for cosine similarity)
+        sparse vectors: modifier IDF (Qdrant computes inverse document
+                       frequency, turning counts into BM25-style scores)
+    and, on a server only, payload indexes on user_id, doc_id, section_id.
+    WHY indexes: every query filters on these; indexes keep filtering fast.
+    Local mode ignores payload indexes, so they are skipped there.
+  - upsert_clauses(): embeds c.text_for_model() (number + heading + text, the
+    contextual chunk header from Phase 1) with both embedders, builds
+    PointStructs with payload = all Clause fields + user_id, and upserts in
+    batches of 256. WHY batches: small requests to a remote server.
+  - delete_document(): deletes by filter (user_id AND doc_id).
+  - get_clauses(): "scroll" pages through all points of a document (no vectors
+    loaded) and sorts them by index. WHY scroll: search returns "most similar";
+    scroll returns "all matching", which is what listing needs.
+  - get_sections(): all parts of given split clauses (used by Phase 4).
+  - search(query, user_id, doc_ids, mode, limit): mode "dense", "sparse" or
+    "hybrid". The user/document filter is passed INTO each search, so other
+    users' clauses can never be candidates. (Hybrid details: PHASE_4 notes.)
+  - _to_clause(): rebuilds a Clause from a payload, dropping user_id.
+
+app/storage/repository.py
+  - SCHEMA: two tables.
+        documents(user_id, doc_id, filename, status, error, page_count,
+                  clause_count, split_method, warnings JSON, full_text,
+                  pii_map JSON, created_at)   PRIMARY KEY (user_id, doc_id)
+        results(user_id, doc_id, key, value JSON, created_at)
+                                              PRIMARY KEY (user_id, doc_id, key)
+    WHY user_id in every key: a user can only ever read their own rows.
+  - DocumentRecord: a dataclass mirroring one documents row.
+  - Repository.__init__: sqlite3.connect(check_same_thread=False) + a
+    threading.Lock. WHY: FastAPI may call from different threads; the lock
+    lets only one use the connection at a time. "PRAGMA journal_mode=WAL":
+    readers don't block the writer, and crashes are safer.
+  - save_document(): INSERT OR REPLACE (an upsert). Uses "?" placeholders.
+    WHY: values are sent separately from the SQL text, which is what prevents
+    SQL injection. Never build SQL with f-strings.
+  - list_documents(): newest first, without full_text (keeps lists light).
+  - get_result(..., max_age_s): returns None if older than max_age_s (a TTL).
+  - _record(): turns a row into a DocumentRecord, decoding JSON columns.
+
+tests/fakes.py
+  - FakeDense: hashes each word into one of 64 buckets (zlib.crc32, stable
+    across runs, unlike Python's hash()) and normalizes. Texts sharing words
+    get similar vectors: enough to test search logic without real models.
+  - FakeSparse: one dimension per word, value = count.
+  - FakeReranker: scores by word overlap (used by Phase 4 tests).
+
+tests/test_storage.py  (10 tests)
+  - dense, sparse and hybrid search each rank the "terminate notice" clause
+    first; users are isolated; clauses come back in order; re-upsert doesn't
+    duplicate; delete removes only one user's copy; get_sections returns all
+    parts; the repository round-trips records/results, honours TTL and deletes.
+
+docs/phase_notes/PHASE_2_CHANGES.txt  (this file)
+
+
+CHANGED FILES
+-------------
+
+app/schemas.py
+  + Clause.section_id = "<doc_id>:s<n>", shared by all parts of one split
+    clause. WHY: Phase 4 fetches the whole clause when one part is retrieved.
+
+app/ingestion/clause_splitter.py
+  + enumerate(raw) -> section_no, and section_id=f"{doc_id}:s{section_no}".
+
+app/config.py
+  - removed max_documents_in_memory (the in-memory store is gone)
+  + sqlite_path="data/app.db", qdrant_url=None, qdrant_path="data/qdrant",
+    qdrant_collection="clauses", embed_model="BAAI/bge-small-en-v1.5",
+    sparse_model="Qdrant/bm25", embed_batch_size=32
+
+app/documents.py  (rewritten)
+  - DocumentStore (dict) -> DocumentService(repo, vectors).
+  - ingest(user_id, bytes, filename): hash -> if this user already has a ready
+    copy, return it (already_uploaded=True) -> parse -> delete old points ->
+    upsert new points -> save the record. WHY delete first: if the splitter
+    changed, old clauses with higher indexes must not linger.
+  - get / list_documents / clauses / delete / get_result / set_result: thin
+    pass-throughs, so routes never touch SQL or Qdrant directly.
+  - lock(key): same per-task asyncio lock as before, now keyed by user too.
+  NOTE: the method is called list_documents, not list. A method named "list"
+  inside a class hides Python's built-in list for type hints written after it
+  ("list[Clause]" then means the method). A good gotcha to remember.
+
+app/api/main.py
+  - lifespan now: loads both embedders, creates the Qdrant client and
+    ClauseVectorStore, ensure_collection(), opens the Repository, builds
+    DocumentService, builds chains. After yield: client.close(), repo.close().
+    WHY close: local-mode Qdrant locks its folder; closing lets the next
+    process (after --reload) open it.
+  - CORS now also allows DELETE and the X-User-Id header.
+
+app/api/routes.py
+  + get_user_id(): reads the X-User-Id header (letters, digits, - and _, up to
+    64 chars; 400 otherwise; "local" if missing). DEVELOPMENT-ONLY identity:
+    it isolates well-behaved users but anyone can send any id. Real auth
+    replaces only this function, because everything else is already scoped.
+  + get_record(): 404 if the document doesn't exist FOR THIS USER (we never
+    reveal that another user's document exists).
+  + get_ready_record(): 409 Conflict if the document is not "ready".
+  + GET /documents (list), DELETE /documents/{id} (204 No Content).
+  ~ upload: calls docs.ingest in run_in_threadpool (parsing AND embedding are
+    CPU work).
+  ~ clauses/simplify/risks: clauses come from Qdrant; results are stored in
+    SQLite as JSON (model_dump) and rebuilt with ClauseResult(**item).
+
+app/api/schemas.py
+  + DocumentInfo.status, .error, .created_at; DocumentList.
+
+tests/conftest.py
+  + sets SQLITE_PATH=":memory:", QDRANT_PATH=":memory:" and a dummy token
+    BEFORE app modules read settings. WHY: tests never touch your data/ folder.
+
+tests/test_api.py
+  ~ monkeypatches get_dense_embedder/get_sparse_embedder in app.api.main with
+    the fakes. + tests for listing, per-user isolation, delete, bad header.
+
+frontend/lib/types.ts   + status, error, created_at, DocumentList
+frontend/lib/api.ts
+  + userId(): a random id (crypto.randomUUID) kept in localStorage and sent as
+    X-User-Id with every request. try/catch because storage can be blocked.
+  + request() merges that header into every call (new Headers(init?.headers)).
+  + 204 handling (no body to parse after DELETE).
+  + listDocuments(), getDocument(), deleteDocument().
+frontend/components/DocumentList.tsx  (new)
+  - loads the list in useEffect; state is set only after the await, and a
+    "cancelled" flag ignores late responses after the component disappears.
+  - Delete asks for confirmation (window.confirm), then removes the row from
+    state with a filter (state is replaced, never mutated).
+frontend/components/ContractWorkspace.tsx
+  + shows <DocumentList> under the upload panel; clicking opens a document.
+  ~ the 404 message no longer mentions server restarts (they no longer lose data).
+
+requirements.txt   + qdrant-client==1.20.1, fastembed==0.9.1
+.env.example       + storage and embedding settings
+.gitignore         + data/  (your database and vectors are local data, not code)
+
+
+HOW TO VERIFY
+-------------
+1. pip install -r requirements.txt
+2. pytest                     -> all tests pass (no downloads needed)
+3. uvicorn app.api.main:app --reload --port 8000
+   First start downloads ~150 MB of models into a cache folder; later starts
+   are fast. Watch the log line "Loading embedding models".
+4. Upload a contract, stop the server, start it again, reload the page:
+   the document is still under "Your documents".
+
+
+LIMITATIONS (honest list)
+-------------------------
+- X-User-Id is not authentication (see get_user_id).
+- Local-mode Qdrant allows one process; use a server for several workers.
+- Upload now also embeds, so it takes a few seconds longer; Phase 8 moves it
+  to a background job with a progress state.
+- Summary and Q&A still read full_text until Phases 3 and 5.

@@ -252,7 +252,7 @@ def split_into_clauses(
             raw.append({"number": h.number, "heading": heading, "start": h.line_start, "end": end, "body": body})
 
     clauses: list[Clause] = []
-    for section in raw:
+    for section_no, section in enumerate(raw):
         body = section["body"].strip()
         if not body:
             continue
@@ -277,6 +277,9 @@ def split_into_clauses(
                     index=index,
                     clause_number=section["number"],
                     heading=section["heading"],
+                    # All parts of one clause share this id, so retrieval can fetch
+                    # the whole clause when it finds one part (Phase 4).
+                    section_id=f"{doc_id}:s{section_no}",
                     page_start=page_at(start),
                     page_end=page_at(max(start, end - 1)),
                     part=part,

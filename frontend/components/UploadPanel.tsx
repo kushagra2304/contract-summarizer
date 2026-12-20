@@ -10,6 +10,7 @@ const MAX_MB = 15; // keep in sync with MAX_UPLOAD_MB in the backend .env
 
 export default function UploadPanel({ onUploaded }: { onUploaded: (doc: DocumentInfo) => void }) {
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   async function handleFile(file: File | undefined) {
@@ -29,11 +30,14 @@ export default function UploadPanel({ onUploaded }: { onUploaded: (doc: Document
 
     setBusy(true);
     try {
-      onUploaded(await api.upload(file));
+      // Phase 8: the API processes the PDF in the background; this polls
+      // its status and reports progress until it is ready.
+      onUploaded(await api.uploadAndWait(file, setProgress));
     } catch (err) {
       setError(errorMessage(err));
     } finally {
       setBusy(false);
+      setProgress(null);
     }
   }
 
@@ -51,6 +55,7 @@ export default function UploadPanel({ onUploaded }: { onUploaded: (doc: Document
           onChange={(e) => handleFile(e.target.files?.[0])}
         />
       </label>
+      {busy && progress && <p className="mt-4 animate-pulse text-sm text-zinc-500">{progress}</p>}
       {error && <p className="mt-4 text-sm text-red-600">{error}</p>}
     </section>
   );
