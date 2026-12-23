@@ -10,6 +10,7 @@ os.environ.update(
     SQLITE_PATH=":memory:",
     QDRANT_PATH=":memory:",
     HUGGINGFACEHUB_API_TOKEN=os.environ.get("HUGGINGFACEHUB_API_TOKEN", "hf_test_dummy"),
+    GROQ_API_KEY="gsk_test_dummy",   # tests never call a real model
     LANGSMITH_TRACING="false",
     RATE_LIMIT_BURST="1000",   # tests fire many requests quickly; one test lowers it on purpose
 )

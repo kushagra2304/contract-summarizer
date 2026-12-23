@@ -35,5 +35,21 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run lint
-      - run: npx tsc --noEmit
+      # Build before tsc: the build generates the route types tsc needs.
       - run: npm run build
+      - run: npx tsc --noEmit
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "GROQ_API_KEY=gsk_ci_dummy" > .env   # no real model is called
+      - run: docker compose up --build --detach
+      - name: Wait until the API and the frontend answer
+        run: |
+          for i in $(seq 60); do
+            curl -fsS localhost:8000/health/ready && curl -fsS -o /dev/null localhost:3000 && exit 0
+            sleep 3
+          done
+          docker compose logs
+          exit 1

@@ -6,8 +6,8 @@ with categories), not free text. There are two ways to get them:
 1. NATIVE structured output: providers with tool calling / JSON-schema support
    (OpenAI, Anthropic, Groq, Google, Mistral API...) fill a schema directly:
    chat_model.with_structured_output(Schema). Most reliable.
-2. PROMPTED JSON: for models without that support (your default Mistral-7B on
-   the Hugging Face text endpoint), we put the JSON schema in the prompt, parse
+2. PROMPTED JSON: for models without that support (such as those on the
+   Hugging Face text endpoint), we put the JSON schema in the prompt, parse
    the reply with PydanticOutputParser, and if it is invalid we send the error
    back and ask again ("repair retry").
 
@@ -42,6 +42,13 @@ def _supports_native(provider: str | None) -> bool:
     return bool(provider) and provider in NATIVE_STRUCTURED
 
 
+def _structured_model(provider: str, model: str, schema: type[T], s) -> Runnable:
+    # Groq: its gpt-oss models often call a tool under the wrong name, which
+    # Groq rejects (400). JSON-schema mode constrains the output directly.
+    kwargs = {"method": "json_schema"} if provider == "groq" else {}
+    return _build_chat_model(provider, model, s).with_structured_output(schema, **kwargs)
+
+
 def build_structured_chain(
     prompt: ChatPromptTemplate,
     schema: type[T],
@@ -54,11 +61,11 @@ def build_structured_chain(
     """
     s = get_settings()
     if _supports_native(s.primary_provider):
-        model = guard(_build_chat_model(s.primary_provider, s.primary_model, s).with_structured_output(schema),
+        model = guard(_structured_model(s.primary_provider, s.primary_model, schema, s),
                       breaker_for(s.primary_provider, s.primary_model))
         chain = prompt.partial(format_instructions=NATIVE_INSTRUCTIONS) | model
-        if _supports_native(s.fallback_provider) and s.fallback_model:
-            fallback = _build_chat_model(s.fallback_provider, s.fallback_model, s).with_structured_output(schema)
+        if s.has_fallback and _supports_native(s.fallback_provider):
+            fallback = _structured_model(s.fallback_provider, s.fallback_model, schema, s)
             chain = chain.with_fallbacks([prompt.partial(format_instructions=NATIVE_INSTRUCTIONS) | fallback])
         return chain
 

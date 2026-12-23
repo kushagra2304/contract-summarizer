@@ -1,6 +1,9 @@
 """HTTP endpoints. Each one is thin: validate input, call a service or chain, shape the output.
 
-Endpoint map:
+Endpoint map (everything except /auth needs a session token):
+    POST   /auth/register                create an account     -> SessionToken
+    POST   /auth/login                   sign in               -> SessionToken
+    POST   /auth/logout                  end this session      -> 204
     GET    /documents                    your documents        -> DocumentList
     POST   /documents                    upload a PDF          -> DocumentInfo
     GET    /documents/{doc_id}           document info         -> DocumentInfo
@@ -18,11 +21,11 @@ or proxies may prefetch or retry them on their own.
 import hashlib
 import json
 import logging
-import re
 
-from fastapi import (APIRouter, BackgroundTasks, Depends, File, Header, HTTPException, Request, Response,
+from fastapi import (APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, Response,
                      UploadFile, status)
 from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.concurrency import run_in_threadpool
 
 from app.api.schemas import (
@@ -33,11 +36,13 @@ from app.api.schemas import (
     ClauseResult,
     ClausesResponse,
     ClauseText,
+    Credentials,
     DocumentInfo,
     DocumentList,
     RiskFindingOut,
     RiskItem,
     RisksResponse,
+    SessionToken,
     SimplifyResponse,
     SourceOut,
     SummaryResponse,
@@ -65,7 +70,7 @@ logger = logging.getLogger(__name__)
 # Written as a number because Starlette renamed the constant between versions.
 router = APIRouter()
 
-USER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+bearer = HTTPBearer(auto_error=False)   # reads "Authorization: Bearer ..."; adds Authorize to /docs
 
 
 # ---------------------------------------------------------------------------
@@ -74,20 +79,12 @@ USER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # FastAPI calls these for each request and passes the result into the endpoint.
 # WHY: endpoints get what they need without global variables, and tests can
 # swap in fakes.
-def get_user_id(x_user_id: str | None = Header(default=None)) -> str:
-    """Who is calling. Every read and write is scoped to this id.
-
-    DEVELOPMENT-ONLY IDENTITY: the browser sends a random id in the X-User-Id
-    header and we trust it. That isolates users who behave, not attackers.
-    Real authentication (a signed token checked here) is the production step;
-    the rest of the code already scopes everything by user_id, so only this
-    function would change.
-    """
-    if x_user_id is None:
-        return "local"
-    if not USER_ID_PATTERN.match(x_user_id):
-        raise HTTPException(400, "Invalid X-User-Id header.")
-    return x_user_id
+def get_user_id(request: Request, cred: HTTPAuthorizationCredentials | None = Depends(bearer)) -> str:
+    """Who is calling, from the session token. Every read and write is scoped to this id."""
+    user_id = request.app.state.auth.user_id(cred.credentials) if cred else None
+    if user_id is None:
+        raise HTTPException(401, "Please sign in.", headers={"WWW-Authenticate": "Bearer"})
+    return user_id
 
 
 def rate_limit(
@@ -106,6 +103,16 @@ def rate_limit(
         raise HTTPException(429, f"Too many requests. Try again in {wait:.0f} s.",
                             headers={"Retry-After": str(max(1, round(wait)))})
     return user_id
+
+
+def auth_rate_limit(request: Request) -> None:
+    """Per-address limit on sign-in and registration: slows password guessing."""
+    ip = request.client.host if request.client else "unknown"
+    wait = request.app.state.auth_limiter.try_acquire(ip)
+    if wait > 0:
+        METRICS.rate_limited += 1
+        raise HTTPException(429, f"Too many attempts. Try again in {wait:.0f} s.",
+                            headers={"Retry-After": str(max(1, round(wait)))})
 
 
 def get_documents(request: Request) -> DocumentService:
@@ -195,6 +202,34 @@ def _error_message(exc: Exception) -> str:
 def _raw_error_message(exc: Exception) -> str:
     # Short, user-safe message. The full traceback goes to the server log.
     return f"{type(exc).__name__}: {str(exc)[:200]}"
+
+
+# ---------------------------------------------------------------------------
+# Accounts
+# ---------------------------------------------------------------------------
+# Plain "def": FastAPI runs these in the thread pool, because hashing a
+# password takes tens of milliseconds of CPU and must not block the event loop.
+@router.post("/auth/register", response_model=SessionToken, status_code=201, dependencies=[Depends(auth_rate_limit)])
+def register(body: Credentials, request: Request) -> SessionToken:
+    token = request.app.state.auth.register(body.username, body.password)
+    if token is None:
+        raise HTTPException(409, "That username is taken.")
+    return SessionToken(token=token)
+
+
+@router.post("/auth/login", response_model=SessionToken, dependencies=[Depends(auth_rate_limit)])
+def login(body: Credentials, request: Request) -> SessionToken:
+    token = request.app.state.auth.login(body.username, body.password)
+    if token is None:
+        raise HTTPException(401, "Wrong username or password.")   # never says which one
+    return SessionToken(token=token)
+
+
+@router.post("/auth/logout", status_code=204)
+def logout(request: Request, cred: HTTPAuthorizationCredentials | None = Depends(bearer)) -> Response:
+    if cred:
+        request.app.state.auth.logout(cred.credentials)
+    return Response(status_code=204)
 
 
 # ---------------------------------------------------------------------------
@@ -555,7 +590,7 @@ async def ask_stream(
     whose quotes must be VERIFIED before anyone sees them (Phase 6). Streaming
     unverified tokens would show text we might have to take back.
     WHY POST + fetch, not EventSource: EventSource can only send GET requests
-    without a body or custom headers (X-User-Id).
+    without a body or custom headers (Authorization).
     Errors before the first byte (404, 409, 429) are normal HTTP errors;
     errors after it arrive as an "error" event, because the 200 status has
     already been sent.

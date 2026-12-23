@@ -41,6 +41,17 @@ CREATE TABLE IF NOT EXISTS results (
     created_at  REAL NOT NULL,
     PRIMARY KEY (user_id, doc_id, key)
 );
+CREATE TABLE IF NOT EXISTS users (
+    user_id       TEXT PRIMARY KEY,
+    username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    password_hash TEXT NOT NULL,          -- salted scrypt, see app/auth.py
+    created_at    REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash  TEXT PRIMARY KEY,         -- SHA-256; the token itself is never stored
+    user_id     TEXT NOT NULL,
+    expires_at  REAL NOT NULL
+);
 """
 
 
@@ -74,6 +85,40 @@ class Repository:
                 # WAL mode: readers don't block the writer; safer on crashes.
                 self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.executescript(SCHEMA)
+            self._conn.commit()
+
+    # ------------------------------------------------------- users and sessions
+    def create_user(self, user_id: str, username: str, password_hash: str) -> bool:
+        """False if the username (ignoring case) is taken."""
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO users (user_id, username, password_hash, created_at) VALUES (?, ?, ?, ?)",
+                (user_id, username, password_hash, time.time()),
+            )
+            self._conn.commit()
+            return cur.rowcount == 1
+
+    def get_user(self, username: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+        return dict(row) if row else None
+
+    def create_session(self, token_hash: str, user_id: str, expires_at: float) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM sessions WHERE expires_at < ?", (time.time(),))
+            self._conn.execute("INSERT INTO sessions VALUES (?, ?, ?)", (token_hash, user_id, expires_at))
+            self._conn.commit()
+
+    def session_user(self, token_hash: str, now: float) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT user_id FROM sessions WHERE token_hash = ? AND expires_at > ?", (token_hash, now)
+            ).fetchone()
+        return row["user_id"] if row else None
+
+    def delete_session(self, token_hash: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
             self._conn.commit()
 
     # -------------------------------------------------------------- documents

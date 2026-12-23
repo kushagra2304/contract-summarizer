@@ -28,7 +28,7 @@ Evaluation (eval/): retrieval metrics, Q&A + faithfulness, risk P/R/F1, on a sam
 ```
 venv\Scripts\activate
 pip install -r requirements.txt
-copy .env.example .env          (first time only, then add your HF token)
+copy .env.example .env          (first time only, then add your Groq API key)
 uvicorn app.api.main:app --reload --port 8000
 ```
 
@@ -44,7 +44,11 @@ npm install
 npm run dev
 ```
 
-Open http://localhost:3000.
+Open http://localhost:3000 and create an account (stored in your local database).
+
+Groq's free tier limits requests per day and tokens per minute. Simplify and
+Red flags use one request per clause, so long contracts are slow and can use up
+the daily limit.
 
 ## Run everything with Docker
 
@@ -69,8 +73,11 @@ is downloaded separately).
 
 ## Useful endpoints
 
+All except `/auth/*` and `/health*` need `Authorization: Bearer <token>`.
+
 | Endpoint | What |
 | --- | --- |
+| `POST /auth/register` · `/auth/login` · `/auth/logout` | Accounts; the first two return a session token |
 | `POST /documents` | Upload; 202 + `processing`, then poll `GET /documents/{id}` |
 | `POST /documents/{id}/simplify` · `/risks` · `/summary` | The three analyses (cached) |
 | `POST /documents/{id}/ask` · `/ask/stream` | Q&A, as one JSON reply or as Server-Sent Events |
@@ -87,6 +94,7 @@ without it, scanned pages are skipped with a warning.
 | --- | --- |
 | `app/config.py` | All settings, read from `.env` and validated |
 | `app/llm.py` | Model factory: provider, retries, circuit breaker, fallback |
+| `app/auth.py` | Accounts, password hashing, session tokens |
 | `app/structured.py` | Validated structured output (native or prompted JSON + repair) |
 | `app/prompts/` | Versioned prompt files |
 | `app/chains/` | LCEL chains: simplify, risk, summary (map/reduce), qa, rewrite |
@@ -102,9 +110,9 @@ without it, scanned pages are skipped with a warning.
 | `app/tracing.py` | LangSmith tracing switch |
 | `app/api/` | FastAPI app, routes and request/response models |
 | `eval/` | Evaluation scripts, sample dataset, CUAD loader |
-| `tests/` | pytest tests (91) |
+| `tests/` | pytest tests |
 | `frontend/` | Next.js UI |
 | `docs/phase_notes/` | What changed in each phase, and why |
 | `Dockerfile`, `frontend/Dockerfile`, `docker-compose.yml` | Containers |
-| `docs/ci.yml` | CI workflow: move it to `.github/workflows/ci.yml` |
+| `.github/workflows/ci.yml` | CI: backend tests, frontend checks, Docker smoke test |
 | `_old_v1/` | The original Streamlit version, kept for comparison |

@@ -56,6 +56,12 @@ CONTRACT_PAGES = [[
 ]]
 
 
+def sign_up(c, username: str) -> dict:
+    r = c.post("/auth/register", json={"username": username, "password": "correct horse"})
+    assert r.status_code == 201
+    return {"Authorization": f"Bearer {r.json()['token']}"}
+
+
 @pytest.fixture
 def client(monkeypatch):
     # Fake embedders instead of downloading real models. Storage is in memory
@@ -64,6 +70,7 @@ def client(monkeypatch):
     monkeypatch.setattr(main_module, "get_sparse_embedder", FakeSparse)
     monkeypatch.setattr(main_module, "get_reranker", FakeReranker)
     with TestClient(app) as c:
+        c.headers.update(sign_up(c, "local"))
         # Replace the real chains (built at start-up) with fakes.
         app.state.chains = {
             "simplify": RunnableLambda(lambda x: "Plain: " + x["clause"][:20]),
@@ -169,7 +176,7 @@ def test_bad_uploads(client):
 
 def test_documents_are_listed_and_isolated_per_user(client, doc_id):
     assert [d["doc_id"] for d in client.get("/documents").json()["documents"]] == [doc_id]
-    other = {"X-User-Id": "someone-else"}
+    other = sign_up(client, "someone-else")
     assert client.get("/documents", headers=other).json()["documents"] == []
     assert client.get(f"/documents/{doc_id}", headers=other).status_code == 404
 
@@ -179,8 +186,43 @@ def test_delete_document(client, doc_id):
     assert client.get(f"/documents/{doc_id}").status_code == 404
 
 
-def test_invalid_user_header_rejected(client):
-    assert client.get("/documents", headers={"X-User-Id": "bad id with spaces"}).status_code == 400
+def test_requests_without_a_valid_token_are_rejected(client, doc_id):
+    for bad in ({"Authorization": ""}, {"Authorization": "Bearer made-up"}, {"Authorization": "", "X-User-Id": "local"}):
+        assert client.get("/documents", headers=bad).status_code == 401
+        assert client.post(f"/documents/{doc_id}/ask", json={"question": "How long?"}, headers=bad).status_code == 401
+        assert client.get("/metrics", headers=bad).status_code == 401
+
+
+def test_login_and_logout(client, doc_id):
+    good = {"username": "LOCAL", "password": "correct horse"}   # usernames ignore case
+    r = client.post("/auth/login", json=good)
+    session = {"Authorization": f"Bearer {r.json()['token']}"}
+    assert [d["doc_id"] for d in client.get("/documents", headers=session).json()["documents"]] == [doc_id]
+    assert client.post("/auth/logout", headers=session).status_code == 204
+    assert client.get("/documents", headers=session).status_code == 401
+    assert client.get("/documents").status_code == 200          # other sessions stay valid
+
+    assert client.post("/auth/login", json={**good, "password": "wrong password"}).status_code == 401
+    assert client.post("/auth/login", json={**good, "username": "nobody"}).status_code == 401
+    assert client.post("/auth/register", json=good).status_code == 409
+    assert client.post("/auth/register", json={"username": "x y", "password": "short"}).status_code == 422
+
+
+def test_sign_in_attempts_are_rate_limited(client):
+    from app.reliability import TokenBucket
+    app.state.auth_limiter = TokenBucket(capacity=2, refill_per_s=0.001)
+    bad = {"username": "local", "password": "wrong password"}
+    assert [client.post("/auth/login", json=bad).status_code for _ in range(3)] == [401, 401, 429]
+
+
+def test_expired_session_and_stored_secrets():
+    from app.auth import AuthService
+    from app.storage.repository import Repository
+    repo = Repository(":memory:")
+    token = AuthService(repo, session_days=0).register("alice", "correct horse")
+    assert AuthService(repo, session_days=30).user_id(token) is None
+    dump = "\n".join(repo._conn.iterdump())
+    assert "correct horse" not in dump and token not in dump
 
 
 def test_injection_question_refused(client, doc_id):
@@ -240,7 +282,7 @@ def test_rate_limit_returns_429(client, doc_id):
     assert int(r.headers["Retry-After"]) >= 1
     # Another user has their own bucket.
     assert client.post(f"/documents/{doc_id}/ask", json={"question": "How long?"},
-                       headers={"X-User-Id": "someone-else"}).status_code == 404  # their doc list is empty
+                       headers=sign_up(client, "someone-else")).status_code == 404  # their doc list is empty
 
 
 def test_ask_stream_sends_progress_then_result(client, doc_id):

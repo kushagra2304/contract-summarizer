@@ -44,6 +44,11 @@ def _build_chat_model(provider: str, model: str, settings: Settings) -> BaseChat
     # These clients have built-in retries with backoff, so we pass max_retries.
     from langchain.chat_models import init_chat_model
 
+    extra = {}
+    if provider == "groq" and "gpt-oss" in model:
+        # A reasoning model: "low" keeps answers fast and saves token quota.
+        extra["reasoning_effort"] = "low"
+
     return init_chat_model(
         model,
         model_provider=provider,
@@ -51,6 +56,7 @@ def _build_chat_model(provider: str, model: str, settings: Settings) -> BaseChat
         max_tokens=settings.max_new_tokens,
         timeout=settings.request_timeout_s,
         max_retries=settings.max_retries,
+        **extra,
     )
 
 
@@ -129,7 +135,7 @@ def get_llm() -> Runnable:
     primary = _with_retry(_build_chat_model(s.primary_provider, s.primary_model, s), s.primary_provider, s)
     primary = guard(primary, breaker_for(s.primary_provider, s.primary_model))
 
-    if s.fallback_provider and s.fallback_model:
+    if s.has_fallback:
         fallback = _with_retry(
             _build_chat_model(s.fallback_provider, s.fallback_model, s), s.fallback_provider, s
         )

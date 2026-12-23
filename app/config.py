@@ -9,8 +9,13 @@ such as TEMPERATURE=hot fails immediately instead of in the middle of a request.
 from functools import lru_cache
 from typing import Literal
 
+from dotenv import load_dotenv
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Provider clients (Groq, OpenAI...) read their API keys from the process
+# environment, not from our Settings object. Variables already set win.
+load_dotenv(".env")
 
 
 class Settings(BaseSettings):
@@ -29,24 +34,28 @@ class Settings(BaseSettings):
 
     # --- Models ------------------------------------------------------------
     # "provider" decides which LangChain integration builds the model (see app/llm.py).
-    primary_provider: str = "huggingface"
-    primary_model: str = "mistralai/Mistral-7B-Instruct-v0.3"
-    # Optional second model used when the primary fails (e.g. provider "groq",
-    # model "llama-3.1-8b-instant"). Needs that provider's package + API key.
-    fallback_provider: str | None = None
-    fallback_model: str | None = None
+    # Groq needs GROQ_API_KEY. (The original default, Mistral-7B on Hugging Face,
+    # is no longer hosted by any inference provider.)
+    primary_provider: str = "groq"
+    primary_model: str = "openai/gpt-oss-120b"
+    # Second model used when the primary fails or is rate-limited. Groq limits
+    # each model separately, so the smaller one adds real headroom.
+    # Empty FALLBACK_MODEL in .env keeps this default; "none" switches it off.
+    fallback_provider: str | None = "groq"
+    fallback_model: str | None = "openai/gpt-oss-20b"
 
     # 0.0 = greedy decoding: the most likely token every time. Contract analysis
     # should be repeatable, so randomness is a bug here, not a feature (Day 14).
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
-    max_new_tokens: int = Field(default=700, gt=0)
+    # Includes the hidden reasoning tokens of models such as gpt-oss.
+    max_new_tokens: int = Field(default=1500, gt=0)
 
     # --- Reliability -------------------------------------------------------
     request_timeout_s: int = Field(default=60, gt=0)   # never wait forever on one call
-    max_retries: int = Field(default=2, ge=0)          # retries AFTER the first attempt
+    max_retries: int = Field(default=4, ge=0)          # retries AFTER the first attempt
     # How many LLM calls may run at the same time in .batch(). LLM calls are I/O-bound,
     # so parallelism helps, but too many trigger 429 rate-limit errors (Day 17).
-    max_concurrency: int = Field(default=4, ge=1)
+    max_concurrency: int = Field(default=2, ge=1)
 
     # --- Limits (cost and abuse control) -----------------------------------
     max_upload_mb: int = Field(default=15, gt=0)
@@ -125,10 +134,15 @@ class Settings(BaseSettings):
     langsmith_project: str = "contract-simplifier"
 
     # --- API ---------------------------------------------------------------
+    session_days: int = Field(default=30, gt=0)   # how long a sign-in lasts
     # Browsers block a page on localhost:3000 from reading responses from
     # localhost:8000 unless the API says that origin is allowed (CORS).
     # In .env write it as JSON: CORS_ORIGINS=["http://localhost:3000"]
     cors_origins: list[str] = ["http://localhost:3000"]
+
+    @property
+    def has_fallback(self) -> bool:
+        return all(v and v.lower() != "none" for v in (self.fallback_provider, self.fallback_model))
 
 
 @lru_cache

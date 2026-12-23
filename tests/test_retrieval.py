@@ -2,6 +2,8 @@
 import asyncio
 
 import pytest
+from langchain_core.exceptions import OutputParserException
+from langchain_core.runnables import RunnableLambda
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 
 import app.structured as structured
@@ -14,7 +16,34 @@ from tests.fakes import FakeDense, FakeReranker, FakeSparse
 
 
 # ---------------------------------------------------------------- structured
+def _use_settings(monkeypatch, **changes):
+    s = get_settings().model_copy(update=changes)
+    monkeypatch.setattr(structured, "get_settings", lambda: s)
+
+
+def test_groq_uses_json_schema_mode_for_primary_and_fallback(monkeypatch):
+    # gpt-oss on Groq fails in tool-calling mode, LangChain's usual default.
+    calls = []
+
+    class Model:
+        def with_structured_output(self, schema, **kwargs):
+            calls.append(kwargs)
+            return RunnableLambda(lambda _: Answer(found=False, answer="-"))
+
+    _use_settings(monkeypatch, primary_provider="groq", fallback_provider="groq", fallback_model="other")
+    monkeypatch.setattr(structured, "_build_chat_model", lambda *a: Model())
+    build_structured_chain(with_format_instructions("x", "{q}"), Answer)
+    assert calls == [{"method": "json_schema"}] * 2
+
+
+def test_fallback_can_be_switched_off():
+    s = get_settings()
+    assert s.model_copy(update={"fallback_provider": "groq", "fallback_model": "m"}).has_fallback
+    assert not s.model_copy(update={"fallback_model": "none"}).has_fallback
+
+
 def test_prompted_json_is_repaired_after_one_bad_reply(monkeypatch):
+    _use_settings(monkeypatch, primary_provider="huggingface")
     replies = ["Sure! Here is the answer: it lasts one year.",            # not JSON
                '```json\n{"found": true, "answer": "One year.", "citations": []}\n```']
     monkeypatch.setattr(structured, "get_llm", lambda: FakeListChatModel(responses=replies))
@@ -25,9 +54,10 @@ def test_prompted_json_is_repaired_after_one_bad_reply(monkeypatch):
 
 
 def test_prompted_json_gives_up_after_repair_attempts(monkeypatch):
+    _use_settings(monkeypatch, primary_provider="huggingface")
     monkeypatch.setattr(structured, "get_llm", lambda: FakeListChatModel(responses=["nope", "still nope"]))
     chain = build_structured_chain(with_format_instructions("x", "{q}"), Answer, repair_attempts=1)
-    with pytest.raises(Exception):
+    with pytest.raises(OutputParserException):
         asyncio.run(chain.ainvoke({"q": "?"}))
 
 

@@ -1,6 +1,7 @@
 // The home page. It is a Server Component (the default in the App Router):
 // the static header and footer render on the server and ship as plain HTML.
-// Only <ContractWorkspace/>, which needs state and clicks, runs in the browser.
+// Only <AuthGate/> and <ContractWorkspace/>, which need state and clicks, run in the browser.
+import AuthGate from "@/components/AuthGate";
 import ContractWorkspace from "@/components/ContractWorkspace";
 
 export default function Home() {
@@ -11,7 +12,9 @@ export default function Home() {
         <p className="mt-1 text-zinc-500">Upload a contract to simplify it, summarize it, find red flags, and ask questions.</p>
       </header>
 
-      <ContractWorkspace />
+      <AuthGate>
+        <ContractWorkspace />
+      </AuthGate>
 
       <footer className="mt-12 text-xs text-zinc-500">
         This tool explains what a contract says. It is not legal advice; consult a lawyer before signing.

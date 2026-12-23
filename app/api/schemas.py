@@ -14,6 +14,15 @@ from pydantic import BaseModel, Field
 from app.schemas import ContractSummary, RiskFinding
 
 
+class Credentials(BaseModel):
+    username: str = Field(min_length=3, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    password: str = Field(min_length=8, max_length=128)
+
+
+class SessionToken(BaseModel):
+    token: str = Field(description='Send as "Authorization: Bearer <token>"')
+
+
 class DocumentInfo(BaseModel):
     doc_id: str
     filename: str

@@ -13,11 +13,12 @@ WHY a separate backend instead of Streamlit:
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routes import router
+from app.api.routes import get_user_id, router
+from app.auth import AuthService
 from app.chains.qa_chain import build_qa_chain
 from app.chains.rewrite_chain import build_rewrite_chain
 from app.chains.risk_chain import build_risk_chain
@@ -65,6 +66,9 @@ async def lifespan(app: FastAPI):
     app.state.repo, app.state.qdrant = repo, client
     app.state.limiter = TokenBucket(settings.rate_limit_burst, settings.rate_limit_per_minute / 60)
 
+    app.state.auth = AuthService(repo, settings.session_days)
+    app.state.auth_limiter = TokenBucket(settings.rate_limit_burst, settings.rate_limit_per_minute / 60)
+
     app.state.documents = DocumentService(repo, vectors)
     # The reranker is only loaded when enabled (it is another ~90 MB model).
     reranker = get_reranker() if settings.rerank_enabled else None
@@ -85,7 +89,7 @@ async def lifespan(app: FastAPI):
     repo.close()
 
 
-app = FastAPI(title="Contract Simplifier API", version="0.8.0", lifespan=lifespan)
+app = FastAPI(title="Contract Simplifier API", version="0.9.0", lifespan=lifespan)
 
 # Phase 8: request id + timing + metrics for every request. Added BEFORE CORS
 # so that CORS (added later = outermost) also covers its responses.
@@ -98,7 +102,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=get_settings().cors_origins,
     allow_methods=["GET", "POST", "DELETE"],
-    allow_headers=["Content-Type", "X-User-Id", "X-Request-ID"],
+    allow_headers=["Content-Type", "Authorization", "X-Request-ID"],
     # Let the browser's JavaScript read these response headers too.
     expose_headers=["X-Request-ID", "Retry-After"],
 )
@@ -135,12 +139,12 @@ async def ready(request: Request):
     return JSONResponse({"status": "ready" if ok else "not ready", "checks": checks}, status_code=200 if ok else 503)
 
 
-@app.get("/metrics")
+@app.get("/metrics", dependencies=[Depends(get_user_id)])
 async def metrics() -> dict:
     """Request counts, latency percentiles, LLM calls/tokens/cost, cache hits,
     rate-limit rejections and circuit-breaker states (Phase 8).
 
-    Not protected here; in production put it behind auth or an internal port.
+    Needs a sign-in; in production also keep it on an internal port.
     """
     s = get_settings()
     return {
